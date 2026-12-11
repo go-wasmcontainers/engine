@@ -195,6 +195,22 @@ jobs:
           test -s /tmp/vuln.json || { echo "::error::govulncheck wrote nothing at all"; exit 1; }
           "$BIN/vulngate" -go "$(go env GOVERSION)" /tmp/vuln.json
 
+  # cmd/wctr's go.mod must not fall more than one minor behind the engine's
+  # latest tag (it sat at v0.32.0 while the engine reached v0.52.0). The
+  # check of what users get from @latest (the released cmd/wctr tag) is
+  # wctr-release-lag.yml, which runs on a schedule so that it cannot hold
+  # main red while a release is in flight.
+  wctrlag:
+    name: cmd/wctr engine requirement
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-go@v7
+        with: { go-version: '1.27.5', cache: false }
+      - run: go -C tools/wctrlag test -count=1 ./...
+      - run: go -C tools/wctrlag run . -repo "$GITHUB_WORKSPACE"
+
   # lineedit is a nested module, now a deprecated alias shim over
   # go-widgets/lineedit (go-widgets/toolkit#548). The guest shell links it,
   # and net/http would cost it +1.8 MB (engine#47): it may depend on
