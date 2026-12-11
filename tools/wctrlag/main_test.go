@@ -156,3 +156,73 @@ func TestMainArgs(t *testing.T) {
 		}
 	}
 }
+
+func wantErr(t *testing.T, err error, substr string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), substr) {
+		t.Errorf("error %v, want one containing %q", err, substr)
+	}
+}
+
+func TestOrderingAcrossMajors(t *testing.T) {
+	if !(semver{0, 9, 0}).less(semver{1, 0, 0}) || (semver{1, 0, 0}).less(semver{0, 9, 0}) {
+		t.Error("a major does not outrank a minor")
+	}
+	if !(semver{1, 1, 0}).less(semver{1, 2, 0}) || (semver{1, 2, 0}).less(semver{1, 1, 0}) {
+		t.Error("minor order wrong")
+	}
+	if !(semver{1, 1, 1}).less(semver{1, 1, 2}) || (semver{1, 1, 2}).less(semver{1, 1, 1}) {
+		t.Error("patch order wrong")
+	}
+	if lag := lagMinors(semver{1, 0, 0}, semver{0, 52, 0}); lag != 0 {
+		t.Errorf("a newer major lags by %d", lag)
+	}
+	if lag := lagMinors(semver{0, 40, 0}, semver{0, 52, 0}); lag != 12 {
+		t.Errorf("lag %d, want 12", lag)
+	}
+}
+
+func TestRunErrors(t *testing.T) {
+	notRepo := t.TempDir()
+	wantErr(t, run(notRepo, false, 1, &bytes.Buffer{}), "git tag --list")
+
+	// tags, but no cmd/wctr/go.mod
+	dir := t.TempDir()
+	mustGit(t, dir, "init", "-q")
+	mustGit(t, dir, "commit", "-q", "--allow-empty", "-m", "x")
+	mustGit(t, dir, "tag", "v0.52.0")
+	wantErr(t, run(dir, false, 1, &bytes.Buffer{}), "go.mod")
+
+	// a go.mod that does not require the engine
+	if err := os.MkdirAll(filepath.Join(dir, "cmd", "wctr"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cmd", "wctr", "go.mod"), []byte("module x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, run(dir, false, 1, &bytes.Buffer{}), "does not require")
+
+	// release check: no cmd/wctr tag, a tag without go.mod, a tag whose go.mod lacks the engine
+	writeWctr(t, dir, "v0.52.0")
+	wantErr(t, run(dir, true, 1, &bytes.Buffer{}), "no cmd/wctr/vX.Y.Z tag")
+	mustGit(t, dir, "tag", "cmd/wctr/v0.1.0") // commit without cmd/wctr/go.mod
+	wantErr(t, run(dir, true, 1, &bytes.Buffer{}), "git show")
+	mustGit(t, dir, "add", ".")
+	mustGit(t, dir, "commit", "-q", "-m", "wctr")
+	if err := os.WriteFile(filepath.Join(dir, "cmd", "wctr", "go.mod"), []byte("module x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, dir, "commit", "-q", "-a", "-m", "no engine")
+	mustGit(t, dir, "tag", "cmd/wctr/v0.2.0")
+	writeWctr(t, dir, "v0.52.0")
+	wantErr(t, run(dir, true, 1, &bytes.Buffer{}), "cmd/wctr/v0.2.0: go.mod does not require")
+}
+
+func TestRunSpecificMessages(t *testing.T) {
+	dir := t.TempDir()
+	mustGit(t, dir, "init", "-q")
+	wantErr(t, run(dir, false, 1, &bytes.Buffer{}), "no engine vX.Y.Z tag")
+	mustGit(t, dir, "commit", "-q", "--allow-empty", "-m", "x")
+	mustGit(t, dir, "tag", "v0.52.0")
+	wantErr(t, run(dir, false, 1, &bytes.Buffer{}), "no such file")
+}
