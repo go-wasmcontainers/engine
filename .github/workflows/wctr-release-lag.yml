@@ -4,12 +4,15 @@ name: wctr-release-lag
 # highest cmd/wctr/vX.Y.Z tag. Bumping cmd/wctr/go.mod on main does not
 # release it, so this fails when the released tag requires an engine more
 # than one minor behind the engine's latest tag: release it with
-# `ghrelease <pr> cmd/wctr/vX.Y.Z`. Scheduled, not on push, so that a red
-# result never holds main (and with it the engine's own release) hostage.
+# `ghrelease <pr> cmd/wctr/vX.Y.Z`. Scheduled (daily), not on push, so that a
+# red result never holds main (and with it the engine's own release) hostage.
+# It also applies the tight one-minor bound to cmd/wctr/go.mod itself (ci.yml
+# only enforces 5). A scheduled workflow is disabled after 60 days without
+# repository activity: the repository is active well within that.
 
 on:
   schedule:
-    - cron: '17 6 * * 1'
+    - cron: '17 6 * * *'
   workflow_dispatch:
 
 permissions:

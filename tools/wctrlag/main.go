@@ -60,8 +60,13 @@ func parseSemver(s string) (semver, bool) {
 		if p == "" || (len(p) > 1 && p[0] == '0') {
 			return semver{}, false
 		}
+		for _, c := range p {
+			if c < '0' || c > '9' {
+				return semver{}, false
+			}
+		}
 		x, err := strconv.Atoi(p)
-		if err != nil || x < 0 {
+		if err != nil {
 			return semver{}, false
 		}
 		n[i] = x
@@ -94,13 +99,23 @@ func highest(tags []string, prefix string) (semver, bool) {
 func engineRequirement(gomod string) (semver, error) {
 	var got semver
 	found := false
+	block := ""
 	for _, line := range strings.Split(gomod, "\n") {
 		if i := strings.Index(line, "//"); i >= 0 {
 			line = line[:i]
 		}
 		f := strings.Fields(line)
-		if len(f) > 0 && f[0] == "require" {
+		switch {
+		case len(f) == 2 && f[1] == "(":
+			block = f[0]
+			continue
+		case len(f) == 1 && f[0] == ")":
+			block = ""
+			continue
+		case block == "" && len(f) > 1 && f[0] == "require":
 			f = f[1:]
+		case block != "require":
+			continue // exclude, replace, retract, tool blocks and other directives
 		}
 		if len(f) == 2 && f[0] == enginePath {
 			v, ok := parseSemver(f[1])

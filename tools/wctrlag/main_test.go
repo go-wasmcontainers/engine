@@ -226,3 +226,63 @@ func TestRunSpecificMessages(t *testing.T) {
 	mustGit(t, dir, "tag", "v0.52.0")
 	wantErr(t, run(dir, false, 1, &bytes.Buffer{}), "no such file")
 }
+
+func TestEngineRequirementBlocks(t *testing.T) {
+	gomod := "module x\n\nrequire (\n\t" + enginePath + " v0.32.0\n)\n\nexclude (\n\t" + enginePath + " v0.52.0\n)\n\nreplace (\n\t" + enginePath + " v0.52.1\n)\n"
+	v, err := engineRequirement(gomod)
+	if err != nil || v.String() != "v0.32.0" {
+		t.Errorf("exclude/replace block read as the requirement: %v, %v", v, err)
+	}
+	if _, err := engineRequirement("module x\n\nexclude (\n\t" + enginePath + " v0.52.0\n)\n"); err == nil {
+		t.Error("an exclude block counted as a requirement")
+	}
+	if _, err := engineRequirement("module x\nexclude " + enginePath + " v0.52.0\n"); err == nil {
+		t.Error("a single-line exclude counted as a requirement")
+	}
+}
+
+func TestParseSemverDigitsOnly(t *testing.T) {
+	for _, s := range []string{"v+1.0.0", "v1.-0.0", "v1.0.0 ", "v1.0.99999999999999999999"} {
+		if _, ok := parseSemver(s); ok {
+			t.Errorf("%q accepted", s)
+		}
+	}
+}
+
+// TestMainFlags drives main against the incident replay: the flags must reach run.
+func TestMainFlags(t *testing.T) {
+	dir := t.TempDir()
+	mustGit(t, dir, "init", "-q")
+	writeWctr(t, dir, "v0.32.0")
+	mustGit(t, dir, "add", ".")
+	mustGit(t, dir, "commit", "-q", "-m", "wctr")
+	mustGit(t, dir, "tag", "cmd/wctr/v0.4.0")
+	mustGit(t, dir, "tag", "v0.34.0")
+	writeWctr(t, dir, "v0.34.0")
+	mustGit(t, dir, "commit", "-q", "-a", "-m", "bump")
+	mustGit(t, dir, "tag", "v0.35.0")
+
+	code := -1
+	osExit = func(c int) { code = c }
+	defer func() { osExit = os.Exit }()
+	old := os.Args
+	defer func() { os.Args = old }()
+	try := func(args ...string) int {
+		code = 0
+		os.Args = append([]string{"wctrlag"}, args...)
+		main()
+		return code
+	}
+	if c := try("-repo", dir); c != 0 {
+		t.Errorf("source one minor behind: exit %d", c)
+	}
+	if c := try("-repo", dir, "-release"); c != 1 {
+		t.Errorf("-release did not reach the release check: exit %d", c)
+	}
+	if c := try("-repo", dir, "-release", "-max", "3"); c != 0 {
+		t.Errorf("-max 3 did not reach the lag check: exit %d", c)
+	}
+	if c := try("-repo", dir, "-max", "0"); c != 1 {
+		t.Errorf("-max 0 did not reach the lag check: exit %d", c)
+	}
+}
