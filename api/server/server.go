@@ -44,13 +44,28 @@ type server struct {
 	d    *daemon.Daemon
 	info Info
 	mux  *http.ServeMux
+
+	beforeAttachStream func() // test seam, nil in production
+}
+
+// Option configures New.
+type Option func(*server)
+
+// WithBeforeAttachStream is a test seam: f is called by an attach after
+// its input is being read and before its output starts, to hold the
+// stream back as a loaded machine does.
+func WithBeforeAttachStream(f func()) Option {
+	return func(s *server) { s.beforeAttachStream = f }
 }
 
 var versionPrefix = regexp.MustCompile(`^/v([0-9]+)\.([0-9]+)(/.*)$`)
 
 // New returns the API handler for d.
-func New(d *daemon.Daemon, info Info) http.Handler {
+func New(d *daemon.Daemon, info Info, opts ...Option) http.Handler {
 	s := &server{d: d, info: info, mux: http.NewServeMux()}
+	for _, o := range opts {
+		o(s)
+	}
 	s.mux.HandleFunc("GET /_ping", s.ping)
 	s.mux.HandleFunc("HEAD /_ping", s.ping)
 	s.mux.HandleFunc("GET /version", s.version)
@@ -669,6 +684,9 @@ func (s *server) containersAttach(w http.ResponseWriter, r *http.Request) {
 	if tty {
 		ctype = "application/vnd.docker.raw-stream"
 	}
+	// The output point is fixed before the input is read: what the input
+	// provokes (an echo) must reach this stream (engine#56).
+	sub := c.Subscribe(boolParam(r, "logs"))
 	rc := http.NewResponseController(w)
 	rc.EnableFullDuplex() // read stdin while writing output (not on every transport)
 	w.Header().Set("Content-Type", ctype)
@@ -684,8 +702,11 @@ func (s *server) containersAttach(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	}
+	if s.beforeAttachStream != nil {
+		s.beforeAttachStream()
+	}
 	var mu sync.Mutex
-	c.Attach(ctx, boolParam(r, "logs"), func(rec container.Record) error {
+	sub.Stream(ctx, func(rec container.Record) error {
 		if (rec.Stream == container.Stdout && !stdout) || (rec.Stream == container.Stderr && !stderr) {
 			return nil
 		}
