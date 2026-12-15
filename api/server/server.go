@@ -634,6 +634,11 @@ func (s *server) containersRestart(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// BeforeAttachStream is a test seam: called by an attach after its input
+// is being read and before its output starts, to hold the stream back as a
+// loaded machine does. Nil in production.
+var BeforeAttachStream func()
+
 // containersAttach streams the container's output from now (with logs=1,
 // from the start of its log) until its next exit, multiplexed as logs are.
 // Docker hijacks the connection for attach; this engine has no stdin to
@@ -669,6 +674,9 @@ func (s *server) containersAttach(w http.ResponseWriter, r *http.Request) {
 	if tty {
 		ctype = "application/vnd.docker.raw-stream"
 	}
+	// The output point is fixed before the input is read: what the input
+	// provokes (an echo) must reach this stream (engine#56).
+	sub := c.Subscribe(boolParam(r, "logs"))
 	rc := http.NewResponseController(w)
 	rc.EnableFullDuplex() // read stdin while writing output (not on every transport)
 	w.Header().Set("Content-Type", ctype)
@@ -684,8 +692,11 @@ func (s *server) containersAttach(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	}
+	if BeforeAttachStream != nil {
+		BeforeAttachStream()
+	}
 	var mu sync.Mutex
-	c.Attach(ctx, boolParam(r, "logs"), func(rec container.Record) error {
+	sub.Stream(ctx, func(rec container.Record) error {
 		if (rec.Stream == container.Stdout && !stdout) || (rec.Stream == container.Stderr && !stderr) {
 			return nil
 		}

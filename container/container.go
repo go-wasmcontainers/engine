@@ -972,6 +972,22 @@ func (m *Manager) Restart(ctx context.Context, ref string) error {
 // what it wrote before too) until its next exit — of the run in progress,
 // or of the next start when it is not running — or its removal.
 func (c *Container) Attach(ctx context.Context, logs bool, fn func(Record) error) error {
+	return c.Subscribe(logs).Stream(ctx, fn)
+}
+
+// Subscription is a point in a container's output, fixed by Subscribe:
+// Stream delivers everything written after it, however late it starts.
+type Subscription struct {
+	c          *Container
+	startExits int
+	seq        int
+}
+
+// Subscribe fixes the point Attach streams from (with logs, the start of
+// the logs). A caller that also feeds the container's input must subscribe
+// first: output the input provokes before the stream starts is then
+// delivered, not lost (engine#56).
+func (c *Container) Subscribe(logs bool) *Subscription {
 	c.mu.Lock()
 	startExits := c.exits
 	c.mu.Unlock()
@@ -979,6 +995,12 @@ func (c *Container) Attach(ctx context.Context, logs bool, fn func(Record) error
 	if !logs {
 		_, seq, _ = c.logs.since(0)
 	}
+	return &Subscription{c: c, startExits: startExits, seq: seq}
+}
+
+// Stream is Attach from the subscribed point.
+func (s *Subscription) Stream(ctx context.Context, fn func(Record) error) error {
+	c, startExits, seq := s.c, s.startExits, s.seq
 	for {
 		c.mu.Lock()
 		done := c.exits > startExits || c.removed

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-wasmcontainers/engine/api"
+	"github.com/go-wasmcontainers/engine/api/server"
 	"github.com/go-wasmcontainers/engine/internal/testutil"
 )
 
@@ -161,6 +162,31 @@ func TestRunInteractive(t *testing.T) {
 	if r := wctr(t, h, "run", "--rm", "-it", "--detach-keys", "ctrl-1", "probe"); r.code != 125 {
 		t.Errorf("bad detach keys: %+v", r)
 	}
+}
+
+// TestAttachEchoBeforeStream: input read by an attach provokes output
+// before the attach's output stream has started (a loaded machine delays
+// the stream; the seam forces it). The echo must still reach the attach:
+// the output point is fixed before the input is read (engine#56).
+func TestAttachEchoBeforeStream(t *testing.T) {
+	dir := shortDir(t)
+	layout := filepath.Join(dir, "layout")
+	testutil.WriteLayout(t, layout, testutil.BuildContent(testutil.ImageSpec{
+		RefName: "probe", Module: testutil.Wasm(t, "probe"), ModulePath: "/bin/probe.wasm",
+		Files: map[string]string{"bin/wasixguest.wasm": string(testutil.Wasm(t, "wasixguest"))},
+		Cmd:   []string{"spin"},
+	}))
+	h := execDaemon(t, dir)
+	must(t, wctr(t, h, "pull", "oci:"+layout+":probe"), 0)
+	must(t, wctr(t, h, "run", "-dit", "--name", "d", "--entrypoint", "wasixguest", "probe", "child-cat"), 0)
+
+	server.BeforeAttachStream = func() { time.Sleep(500 * time.Millisecond) }
+	t.Cleanup(func() { server.BeforeAttachStream = nil })
+	r := wctrGated(t, h, "two\r", "two\r\n", "\x10\x11", "attach", "d")
+	if r.code != 0 || !strings.Contains(r.stdout, "two\r\n") {
+		t.Fatalf("attach with the echo before the stream: %+v", r)
+	}
+	must(t, wctr(t, h, "rm", "-f", "d"), 0)
 }
 
 func waitExited(t *testing.T, c *api.Client, id string) {
