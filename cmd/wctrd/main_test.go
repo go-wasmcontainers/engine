@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	goversion "go/version"
 	"net"
 	"os"
 	"os/exec"
@@ -23,6 +24,31 @@ func shortDir(t *testing.T) string {
 	}
 	t.Cleanup(func() { os.RemoveAll(d) })
 	return d
+}
+
+// workspaceGo returns the highest "go" directive among the go.mod files.
+func workspaceGo(t *testing.T, mods ...string) string {
+	t.Helper()
+	best := ""
+	for _, m := range mods {
+		b, err := os.ReadFile(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			if len(f) == 2 && f[0] == "go" {
+				if best == "" || goversion.Compare("go"+f[1], "go"+best) > 0 {
+					best = f[1]
+				}
+				break
+			}
+		}
+	}
+	if best == "" {
+		t.Fatal("no go directive in " + strings.Join(mods, ", "))
+	}
+	return best
 }
 
 func TestServeAndSocket(t *testing.T) {
@@ -146,7 +172,10 @@ func TestAcceptance(t *testing.T) {
 	// against this tree's engine, not the released one it requires.
 	work := filepath.Join(dir, "go.work")
 	root := testutil.RepoRoot()
-	if err := os.WriteFile(work, []byte("go 1.27.3\n\nuse (\n\t"+strconv.Quote(root)+"\n\t"+strconv.Quote(filepath.Join(root, "cmd", "wctr"))+"\n)\n"), 0o644); err != nil {
+	// The workspace's go line must be at least the highest go directive
+	// of its modules, or go refuses it; Renovate moves those directives.
+	goLine := workspaceGo(t, filepath.Join(root, "go.mod"), filepath.Join(root, "cmd", "wctr", "go.mod"))
+	if err := os.WriteFile(work, []byte("go "+goLine+"\n\nuse (\n\t"+strconv.Quote(root)+"\n\t"+strconv.Quote(filepath.Join(root, "cmd", "wctr"))+"\n)\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []string{"wctr", "wctrd"} {
