@@ -44,13 +44,28 @@ type server struct {
 	d    *daemon.Daemon
 	info Info
 	mux  *http.ServeMux
+
+	beforeAttachStream func() // test seam, nil in production
+}
+
+// Option configures New.
+type Option func(*server)
+
+// WithBeforeAttachStream is a test seam: f is called by an attach after
+// its input is being read and before its output starts, to hold the
+// stream back as a loaded machine does.
+func WithBeforeAttachStream(f func()) Option {
+	return func(s *server) { s.beforeAttachStream = f }
 }
 
 var versionPrefix = regexp.MustCompile(`^/v([0-9]+)\.([0-9]+)(/.*)$`)
 
 // New returns the API handler for d.
-func New(d *daemon.Daemon, info Info) http.Handler {
+func New(d *daemon.Daemon, info Info, opts ...Option) http.Handler {
 	s := &server{d: d, info: info, mux: http.NewServeMux()}
+	for _, o := range opts {
+		o(s)
+	}
 	s.mux.HandleFunc("GET /_ping", s.ping)
 	s.mux.HandleFunc("HEAD /_ping", s.ping)
 	s.mux.HandleFunc("GET /version", s.version)
@@ -634,11 +649,6 @@ func (s *server) containersRestart(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// BeforeAttachStream is a test seam: called by an attach after its input
-// is being read and before its output starts, to hold the stream back as a
-// loaded machine does. Nil in production.
-var BeforeAttachStream func()
-
 // containersAttach streams the container's output from now (with logs=1,
 // from the start of its log) until its next exit, multiplexed as logs are.
 // Docker hijacks the connection for attach; this engine has no stdin to
@@ -692,8 +702,8 @@ func (s *server) containersAttach(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	}
-	if BeforeAttachStream != nil {
-		BeforeAttachStream()
+	if s.beforeAttachStream != nil {
+		s.beforeAttachStream()
 	}
 	var mu sync.Mutex
 	sub.Stream(ctx, func(rec container.Record) error {

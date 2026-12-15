@@ -20,7 +20,7 @@ import (
 )
 
 // execDaemon serves the engine's WASI host with the WASIX module.
-func execDaemon(t *testing.T, dir string) string {
+func execDaemon(t *testing.T, dir string, opts ...server.Option) string {
 	t.Helper()
 	e := wazero.New(wazero.Options{HostModules: []wasi.HostModule{wasi.WASIX}, CompilationCache: testutil.CompilationCache()})
 	d, err := daemon.New(daemon.Options{Root: filepath.Join(dir, "data"), Containers: container.Options{Executor: e}})
@@ -32,7 +32,7 @@ func execDaemon(t *testing.T, dir string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: server.New(d, server.Info{Version: "test"})}
+	srv := &http.Server{Handler: server.New(d, server.Info{Version: "test"}, opts...)}
 	go srv.Serve(l)
 	t.Cleanup(func() {
 		d.Close(context.Background())

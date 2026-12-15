@@ -113,9 +113,10 @@ func TestRunInteractive(t *testing.T) {
 
 	// Detach and reattach.
 	must(t, wctr(t, h, "run", "-dit", "--name", "d", "--entrypoint", "wasixguest", "probe", "child-cat"), 0)
-	// The detach keys must follow the echo of "one": the server ends the
-	// output stream at once on the detach keys, dropping whatever it has
-	// not written yet (engine#56). So the keys wait for the echo.
+	// The detach keys follow the echo of "one" so that the test asserts the
+	// echo reached the attach. The server delivers what was written before
+	// a detach (engine#56; TestAttachEchoBeforeStream and the container
+	// package's TestStreamDeliversOutputWrittenBeforeTheCancel hold it).
 	r := wctrGated(t, h, "one\r", "one\r\n", "\x10\x11ignored\r", "attach", "d")
 	if r.code != 0 || !strings.Contains(r.stdout, "one\r\n") || strings.Contains(r.stdout, "ignored") {
 		t.Fatalf("attach, then ctrl-p ctrl-q: %+v", r)
@@ -170,23 +171,50 @@ func TestRunInteractive(t *testing.T) {
 // the output point is fixed before the input is read (engine#56).
 func TestAttachEchoBeforeStream(t *testing.T) {
 	dir := shortDir(t)
+	hold := server.WithBeforeAttachStream(func() { time.Sleep(500 * time.Millisecond) })
 	layout := filepath.Join(dir, "layout")
 	testutil.WriteLayout(t, layout, testutil.BuildContent(testutil.ImageSpec{
 		RefName: "probe", Module: testutil.Wasm(t, "probe"), ModulePath: "/bin/probe.wasm",
 		Files: map[string]string{"bin/wasixguest.wasm": string(testutil.Wasm(t, "wasixguest"))},
 		Cmd:   []string{"spin"},
 	}))
-	h := execDaemon(t, dir)
+	h := execDaemon(t, dir, hold)
 	must(t, wctr(t, h, "pull", "oci:"+layout+":probe"), 0)
 	must(t, wctr(t, h, "run", "-dit", "--name", "d", "--entrypoint", "wasixguest", "probe", "child-cat"), 0)
 
-	server.BeforeAttachStream = func() { time.Sleep(500 * time.Millisecond) }
-	t.Cleanup(func() { server.BeforeAttachStream = nil })
 	r := wctrGated(t, h, "two\r", "two\r\n", "\x10\x11", "attach", "d")
 	if r.code != 0 || !strings.Contains(r.stdout, "two\r\n") {
 		t.Fatalf("attach with the echo before the stream: %+v", r)
 	}
 	must(t, wctr(t, h, "rm", "-f", "d"), 0)
+}
+
+// TestAttachExitBeforeStream: echo, then ^D (the container exits) while the
+// attach's stream is held back. The exit is after the subscription, so the
+// stream still ends with it; fixing the point late waited for a next exit
+// that never came (engine#56). Bounded, so the old order fails, not hangs.
+func TestAttachExitBeforeStream(t *testing.T) {
+	dir := shortDir(t)
+	hold := server.WithBeforeAttachStream(func() { time.Sleep(500 * time.Millisecond) })
+	layout := filepath.Join(dir, "layout")
+	testutil.WriteLayout(t, layout, testutil.BuildContent(testutil.ImageSpec{
+		RefName: "probe", Module: testutil.Wasm(t, "probe"), ModulePath: "/bin/probe.wasm",
+		Files: map[string]string{"bin/wasixguest.wasm": string(testutil.Wasm(t, "wasixguest"))},
+		Cmd:   []string{"spin"},
+	}))
+	h := execDaemon(t, dir, hold)
+	must(t, wctr(t, h, "pull", "oci:"+layout+":probe"), 0)
+	must(t, wctr(t, h, "run", "-dit", "--name", "d", "--entrypoint", "wasixguest", "probe", "child-cat"), 0)
+	done := make(chan result, 1)
+	go func() { done <- wctrIn(t, h, "two\r\x04", "attach", "--detach-keys", "ctrl-x", "d") }()
+	select {
+	case r := <-done:
+		if r.code != 0 || !strings.Contains(r.stdout, "two\r\n") {
+			t.Fatalf("exit before stream: %+v", r)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("attach hung: the exit happened before the stream and was missed")
+	}
 }
 
 func waitExited(t *testing.T, c *api.Client, id string) {

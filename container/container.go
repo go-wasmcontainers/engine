@@ -976,7 +976,8 @@ func (c *Container) Attach(ctx context.Context, logs bool, fn func(Record) error
 }
 
 // Subscription is a point in a container's output, fixed by Subscribe:
-// Stream delivers everything written after it, however late it starts.
+// Stream delivers everything written after it, and an exit after it. The
+// log buffer is bounded: a very late stream skips the oldest records.
 type Subscription struct {
 	c          *Container
 	startExits int
@@ -1020,6 +1021,15 @@ func (s *Subscription) Stream(ctx context.Context, fn func(Record) error) error 
 		case <-logCh:
 		case <-stateCh:
 		case <-ctx.Done():
+			// The select picks at random when output and the cancellation
+			// are both ready: what was written before the cancel is still
+			// delivered (engine#56).
+			recs, _, _ := c.logs.since(seq)
+			for _, r := range recs {
+				if err := fn(r); err != nil {
+					return err
+				}
+			}
 			return ctx.Err()
 		}
 	}
