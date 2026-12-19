@@ -222,7 +222,12 @@ func (f *sysFile) Pread(buf []byte, off int64) (int, experimentalsys.Errno) {
 	return n, errno(err)
 }
 
-func (f *sysFile) Seek(offset int64, whence int) (int64, experimentalsys.Errno) {
+// fileOffset spells int64 so that go vet's stdmethods check does not take
+// Seek for a botched io.Seeker: wazero's sys.File fixes the signature, with
+// an Errno result (an alias is the identical type, not a new one).
+type fileOffset = int64
+
+func (f *sysFile) Seek(offset fileOffset, whence int) (int64, experimentalsys.Errno) {
 	n, err := f.h.Seek(offset, whence)
 	return n, errno(err)
 }

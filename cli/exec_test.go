@@ -44,6 +44,12 @@ func execDaemon(t *testing.T, dir string, opts ...server.Option) string {
 
 func wctrIn(t *testing.T, host, stdin string, args ...string) result {
 	t.Helper()
+	return runIn(host, stdin, args...)
+}
+
+// runIn is wctrIn without the *testing.T, for a goroutine that may outlive
+// the test (a failed test must not be touched afterwards).
+func runIn(host, stdin string, args ...string) result {
 	cmd := RootCmd(Options{})
 	var out, errb bytes.Buffer
 	cmd.SetOut(&out)
