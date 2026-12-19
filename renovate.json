@@ -1,4 +1,12 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>go-wasmcontainers/.github"]
+  "extends": ["github>go-wasmcontainers/.github"],
+  "packageRules": [
+    {
+      "description": "connect/v2 v2.2.0 does not build for GOOS=js: connecthttp/websocket_client.go:245-249 sets websocket.DialOptions fields (HTTPClient, HTTPHeader, CompressionMode, CompressionThreshold) that coder/websocket does not have on js. The playground imports netdriver/relaynet, and so connecthttp, in its js build. Only this version is skipped: later ones are proposed and judged by the js job in ci.yml.",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["connectrpc.com/connect/v2"],
+      "allowedVersions": "!/^v?2\\.2\\.0$/"
+    }
+  ]
 }
