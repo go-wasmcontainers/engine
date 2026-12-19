@@ -1022,8 +1022,10 @@ func (s *Subscription) Stream(ctx context.Context, fn func(Record) error) error 
 		case <-stateCh:
 		case <-ctx.Done():
 			// The select picks at random when output and the cancellation
-			// are both ready: what was written before the cancel is still
-			// delivered (engine#56).
+			// are both ready: what was written up to the cancel being seen
+			// is still delivered (engine#56). The snapshot is taken after
+			// the cancellation is observed, so output written between the
+			// cancel and the snapshot goes out too; it is bounded.
 			recs, _, _ := c.logs.since(seq)
 			for _, r := range recs {
 				if err := fn(r); err != nil {

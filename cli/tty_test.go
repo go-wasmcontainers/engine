@@ -206,7 +206,8 @@ func TestAttachExitBeforeStream(t *testing.T) {
 	must(t, wctr(t, h, "pull", "oci:"+layout+":probe"), 0)
 	must(t, wctr(t, h, "run", "-dit", "--name", "d", "--entrypoint", "wasixguest", "probe", "child-cat"), 0)
 	done := make(chan result, 1)
-	go func() { done <- wctrIn(t, h, "two\r\x04", "attach", "--detach-keys", "ctrl-x", "d") }()
+	// The goroutine does not touch t: on a timeout it outlives the test.
+	go func() { done <- runIn(h, "two\r\x04", "attach", "--detach-keys", "ctrl-x", "d") }()
 	select {
 	case r := <-done:
 		if r.code != 0 || !strings.Contains(r.stdout, "two\r\n") {
