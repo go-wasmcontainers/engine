@@ -12,7 +12,7 @@ require (
 )
 
 require (
-	connectrpc.com/connect/v2 v2.2.0
+	connectrpc.com/connect/v2 v2.1.0
 	github.com/docker/go-units v0.5.0
 	github.com/go-wasmcontainers/relay v0.4.2
 	github.com/go-widgets/lineedit v0.1.1
