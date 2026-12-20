@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/go-wasmcontainers/build v0.4.1
 	github.com/go-wasmcontainers/compose v0.7.0
-	github.com/go-wasmcontainers/engine v0.52.1
+	github.com/go-wasmcontainers/engine v0.52.3
 	github.com/spf13/cobra v1.10.2
 )
 
