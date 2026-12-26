@@ -85,6 +85,14 @@ func TestInternalRefusesADriverTurnedRemoteAfterAttach(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// An operation that is wrongly let through must fail the test, not block
+	// it: every socket that can wait gets a deadline.
+	for _, s := range []interface{ SetDeadline(time.Time) error }{conn, peer, pc} {
+		if err := s.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	d.remote.Store(true)
 	refused := func(what string, err error) {
 		t.Helper()
@@ -108,6 +116,9 @@ func TestInternalRefusesADriverTurnedRemoteAfterAttach(t *testing.T) {
 	refused("datagram receive", err)
 	_, err = peer.Read(make([]byte, 1))
 	refused("read on an accepted conn", err)
+	if t.Failed() {
+		t.FailNow() // the Accept below would wait on a listener left open
+	}
 
 	// The sockets were closed, not merely refused: they stay dead when the
 	// driver turns back, while a new dial is judged afresh.
