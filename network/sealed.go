@@ -338,6 +338,12 @@ func (s sealed) check() error {
 	if s.socks.tripped.Load() || !netdriver.Confined(s.drv) || netdriver.IsRemote(s.Endpoint) {
 		return fmt.Errorf("%w: network %s: %w", ErrEgress, s.name, syscall.ENETUNREACH)
 	}
+	// The DRIVER is asked too, not only the endpoint: one that turned Remote
+	// after the attach is somebody else's machine now (refuseRemote). No lock
+	// of ours is held: every caller of check holds none.
+	if r, ok := s.drv.(netdriver.Remote); ok && r.Remote() {
+		return fmt.Errorf("%w: network %s: its driver is remote: %w", ErrEgress, s.name, syscall.ENETUNREACH)
+	}
 	return nil
 }
 

@@ -59,7 +59,7 @@ func TestEgressStateCleansRelayText(t *testing.T) {
 		t.Errorf("operator %d runes, want %d", n, maxOperator)
 	}
 	ld := s.Counters.LastDenied
-	if ld == nil || ld.Host != "evil.example.org" {
+	if ld == nil || ld.Host != "" { // not a host name: not shown as one (engine#96)
 		t.Fatalf("last denied %+v", ld)
 	}
 	if !strings.HasPrefix(ld.Reason, "sni") || len([]rune(ld.Reason)) != maxDenialReason {

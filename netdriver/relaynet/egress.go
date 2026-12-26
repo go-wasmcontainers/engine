@@ -2,6 +2,7 @@ package relaynet
 
 import (
 	"math"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -24,6 +25,10 @@ const (
 	maxReason       = 128
 	maxDenialReason = 64
 	maxDenialHost   = 253
+	// maxMarks is how many combining marks one base character keeps (UTS #39,
+	// section 5.4: forbid more than 4 nonspacing marks in a row, and the same
+	// one twice).
+	maxMarks = 4
 	// minDeniedUnix is 2000-01-01: no real denial is older. maxSkew is how far
 	// ahead of this machine's clock a denial may claim to be.
 	minDeniedUnix = 946684800
@@ -35,22 +40,77 @@ var nowFunc = time.Now
 
 // clean makes text from another party safe to draw: invalid UTF-8, control
 // characters, format characters (which include every bidi override and
-// isolate) and line and paragraph separators are dropped, and what is left is
-// cut to max runes.
+// isolate) and line and paragraph separators are dropped, as are variation
+// selectors and the combining marks past what a character can carry (none
+// without a visible character before it, at most maxMarks, never the same one
+// twice in a row), and what is left is cut to max runes. Text in which nothing
+// is visible (spaces, Hangul fillers, the blank Braille pattern...) is "".
+// Homoglyphs and markup pass: the result is untrusted text.
 func clean(s string, max int) string {
 	var b strings.Builder
 	n := 0
+	base, marks, last := false, 0, rune(0)
 	for _, r := range strings.ToValidUTF8(s, "") {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
 			continue
 		}
+		if unicode.Is(unicode.Variation_Selector, r) {
+			continue
+		}
+		if unicode.Is(unicode.M, r) {
+			if !base || marks >= maxMarks || r == last {
+				continue
+			}
+			marks++
+		} else {
+			base, marks = visible(r), 0
+		}
+		last = r
 		if n == max {
 			break
 		}
 		b.WriteRune(r)
 		n++
 	}
-	return b.String()
+	out := b.String()
+	if strings.IndexFunc(out, visible) < 0 {
+		return ""
+	}
+	return out
+}
+
+// visible reports whether r draws something by itself: a graphic character
+// that is no space, no mark, not default-ignorable (the Hangul fillers) and
+// not the blank Braille pattern or musical notehead.
+func visible(r rune) bool {
+	if r == '\u2800' || r == '\U0001D159' || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) {
+		return false
+	}
+	return unicode.IsGraphic(r) && !unicode.IsSpace(r) && !unicode.Is(unicode.Zs, r) && !unicode.Is(unicode.M, r)
+}
+
+// deniedHost reports whether h is what the relay documents last_denied_host to
+// be, "the name or address asked for": an IP literal without a zone (a zone is
+// free text), or a host name. A name an application asked for may carry
+// underscores, capitals, one trailing dot and a single label.
+func deniedHost(h string) bool {
+	if a, err := netip.ParseAddr(h); err == nil {
+		return a.Zone() == ""
+	}
+	h = strings.TrimSuffix(h, ".")
+	if len(h) > maxDenialHost {
+		return false
+	}
+	for _, l := range strings.Split(h, ".") {
+		if l == "" || len(l) > 63 || strings.IndexFunc(l, notInName) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func notInName(r rune) bool {
+	return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
 }
 
 // finite reports whether a rate the relay sent can be shown: a number, not
@@ -167,6 +227,20 @@ func (d *Driver) EgressState() netdriver.NetworkEgress {
 				den.Time = time.Unix(u, 0)
 			}
 			out.Counters.LastDenied = den
+		}
+		// The relay blanks a name that is not allowlisted (another member asked
+		// for it) and still says why and when: that refusal is shown, unnamed.
+		if r := clean(c.GetLastDeniedReason(), maxDenialReason); out.Counters.LastDenied == nil && r != "" {
+			den := &netdriver.EgressDenial{Reason: r}
+			if u := c.GetLastDeniedUnix(); u >= minDeniedUnix && u <= nowFunc().Add(maxSkew).Unix() {
+				den.Time = time.Unix(u, 0)
+			}
+			out.Counters.LastDenied = den
+		}
+		// A host that is no host name and no address is not shown as one: the
+		// refusal stays, with its reason and time.
+		if den := out.Counters.LastDenied; den != nil && !deniedHost(c.GetLastDeniedHost()) {
+			den.Host = ""
 		}
 	}
 	return out

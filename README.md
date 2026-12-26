@@ -320,7 +320,12 @@ wait on, so the browser's engine worker keeps its event loop.
   attach and at every dial, resolve and listen of the endpoint, and an
   endpoint that reports `Remote()` is refused, so a relay that learns its
   egress later is cut off: every read, write, accept and new socket is
-  refused (`ENETUNREACH`) and the endpoint's open sockets are closed. They
+  refused (`ENETUNREACH`) and the endpoint's open sockets are closed. The
+  driver's `Remote()` is asked at the same points: a driver that turns remote
+  after it was attached is cut off the same way. Nothing notifies that change,
+  so open sockets are closed at the next call on the endpoint or its sockets
+  (an idle blocked `Read` or `Accept` waits until then), and stay closed if the
+  driver turns back. They
   are closed as soon as a driver that implements `netdriver.EgressNotifier`
   calls back as it turns egress on (the notice is the verdict, even before
   `EgressEnabled` reads true, and may be sent under the driver's own lock; the
@@ -413,7 +418,13 @@ wait on, so the browser's engine worker keeps its event loop.
   on the relay driver never fires. In Go: `netdriver.EgressReporter`,
   `network.Network.Egress`, `api.Network.Egress`; the relay driver is
   `relaynet.Driver` (`EgressEnabled`, `EgressState`, `SetOrigin`;
-  `Join`/`Connect` set the origin).
+  `Join`/`Connect` set the origin). `Reason`, `Operator` and
+  `Counters.LastDenied.Reason` are **untrusted text** from the relay: control,
+  format and variation-selector characters and piled-up combining marks are
+  dropped, and a label with nothing visible is empty, but homoglyphs and
+  markup pass, so escape them where you draw them. `LastDenied.Host` is a
+  host name, an IP address or empty (the relay names only allowlisted names
+  and addresses; the refusal, its reason and time are still shown).
 - `--network none` (and `--wasi wazero`) gives no sockets: `sock_open`
   fails with `ENOTSUP`. `--network host` is refused.
 

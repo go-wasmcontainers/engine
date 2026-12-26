@@ -1,0 +1,2 @@
+go test fuzz v1
+string("東京大学 ガ ガ")

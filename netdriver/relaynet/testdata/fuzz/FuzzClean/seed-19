@@ -1,0 +1,2 @@
+go test fuzz v1
+string("Đại học Quốc gia Hồ Chí Minh")

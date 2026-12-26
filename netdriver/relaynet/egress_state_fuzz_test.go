@@ -109,7 +109,7 @@ func FuzzEgressState(f *testing.F) {
 			}
 		}
 		if ld := s.Counters.LastDenied; ld != nil {
-			if ld.Host == "" || !shown(ld.Host, maxDenialHost) || !shown(ld.Reason, maxDenialReason) {
+			if (ld.Host != "" && !deniedHost(ld.Host)) || !shown(ld.Host, maxDenialHost) || !shown(ld.Reason, maxDenialReason) {
 				t.Fatalf("denial %+v", ld)
 			}
 			if !ld.Time.IsZero() && (ld.Time.Unix() < minDeniedUnix || ld.Time.After(now0.Add(maxSkew))) {
