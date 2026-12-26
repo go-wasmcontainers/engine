@@ -23,6 +23,12 @@ const EgressPort = 443
 // NetworkEgress is what the engine says, read-only, about a network's way out
 // of the engine: for `network inspect` and for a UI that draws the gateway.
 // It carries no secret and no payload.
+//
+// Its strings come from another party (the relay and its operator) and are
+// UNTRUSTED TEXT: a driver bounds them and drops what cannot be drawn, but
+// homoglyphs and markup pass, so a consumer must escape them for its medium
+// and must not read them as the engine's own words. An empty Operator, or an
+// empty EgressDenial.Host, means none was given.
 type NetworkEgress struct {
 	Policy    string         // PolicyNone | PolicyInternal | PolicyGateway | PolicyUnknown
 	Reason    string         // "engine-internal network", "internal: true", "class relay", ...
@@ -72,7 +78,8 @@ type EgressCounters struct {
 	LastDenied         *EgressDenial // no payload
 }
 
-// EgressDenial is the last thing the gateway refused.
+// EgressDenial is the last thing the gateway refused. Host is a host name or an
+// IP address, or "" when the gateway named none; Reason is untrusted text.
 type EgressDenial struct {
 	Host   string
 	Reason string

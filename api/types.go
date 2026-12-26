@@ -237,6 +237,10 @@ type Network struct {
 // this engine does not know: treated as able to leave). Gateway is present
 // only for "gateway". Allowlist is exact host names on port 443/TCP; nothing
 // else is carried, so nothing else is listed. No token, no payload.
+//
+// Reason, EgressGateway.Operator and EgressDenial.Reason are UNTRUSTED TEXT
+// from the relay and its operator: escape them for the medium they are drawn
+// in. Homoglyphs and markup are not filtered.
 type NetworkEgress struct {
 	Policy    string         `json:"Policy"`
 	Reason    string         `json:"Reason"`
@@ -291,7 +295,8 @@ type EgressCounters struct {
 	LastDenied           *EgressDenial `json:"LastDenied,omitempty"`
 }
 
-// EgressDenial is the last thing the gateway refused; no payload.
+// EgressDenial is the last thing the gateway refused; no payload. Host is a host
+// name or an IP address, or "" when the gateway named none.
 type EgressDenial struct {
 	Host   string `json:"Host"`
 	Reason string `json:"Reason"`

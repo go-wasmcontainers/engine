@@ -511,7 +511,7 @@ func (m *Manager) AddDriver(name, driverName string, d netdriver.NetworkDriver) 
 // EgressEnabled is false); a driver that says nothing, or a wrapper that
 // hides the method, is refused (ErrEgress). The declaration is asked again
 // at every Attach and every Dial/Resolve/Listen of the endpoint, and an
-// endpoint that reports Remote is refused, so egress learnt later (a relay's
+// endpoint, or a driver, that reports Remote is refused, so egress learnt later (a relay's
 // Welcome) closes the network instead of opening it
 // (playground-egress-threat-model.md section 11). A name that was ever
 // internal stays internal when re-added after RemoveDriver.

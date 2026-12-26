@@ -1,0 +1,2 @@
+go test fuzz v1
+string("no\x1b egress\u202e")
