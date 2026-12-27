@@ -147,7 +147,8 @@ func listenUnix(path string) (net.Listener, error) {
 			c.Close()
 			return nil, fmt.Errorf("another daemon is listening on %s", path)
 		}
-		if err := os.Remove(path); err != nil {
+		// The daemon that owned it may remove it first, as it stops.
+		if err := removeStale(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 	}
@@ -176,23 +177,39 @@ func listenUnix(path string) (net.Listener, error) {
 		l.Close()
 		return nil, err
 	}
-	return &socketListener{Listener: l, path: path}, nil
+	// Which file is ours, for Close. A nil own (it is already gone) matches
+	// nothing. Windows reads a file's identity at its first comparison, hence
+	// the one here.
+	own, _ := os.Lstat(path)
+	os.SameFile(own, own)
+	return &socketListener{Listener: l, path: path, own: own}, nil
 }
 
-// socketListener removes its socket file when it closes, and then never again:
-// the file goes while the socket still listens, so nobody can have taken the
-// path. Once closed, a new daemon may find the socket unanswered and put its
-// own there, while this one is still waiting for its clients.
+// socketListener removes its socket file when it closes, if the path still
+// holds that file, and then never again. It does so while the socket still
+// listens: another daemon takes the path only once nothing answers there, and
+// while this socket is open no new file can pass for its own.
 type socketListener struct {
 	net.Listener
 	path   string
+	own    os.FileInfo
 	remove sync.Once
 }
 
 func (l *socketListener) Close() error {
-	l.remove.Do(func() { os.Remove(l.path) })
+	l.remove.Do(func() {
+		if now, err := os.Lstat(l.path); err == nil && os.SameFile(now, l.own) {
+			os.Remove(l.path)
+		}
+	})
 	return l.Listener.Close()
 }
+
+// removeStale removes a socket nothing answers on; a test replaces it.
+var removeStale = os.Remove
+
+// serveHTTP is (*http.Server).Serve; a test replaces it.
+var serveHTTP = (*http.Server).Serve
 
 // newExecutor makes the daemon's executor; a test replaces it.
 var newExecutor = func(o wazero.Options) runtime.Executor { return wazero.New(o) }
@@ -316,7 +333,7 @@ func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) 
 	}
 	fmt.Fprintf(out, "wctrd %s listening on unix://%s (data root %s)\n", version, u.Path, cfg.DataRoot)
 	errc := make(chan error, 1)
-	go func() { errc <- srv.Serve(l) }()
+	go func(do func(*http.Server, net.Listener) error) { errc <- do(srv, l) }(serveHTTP)
 	if ready != nil {
 		ready <- u.Path
 	}

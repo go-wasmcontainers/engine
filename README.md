@@ -143,7 +143,11 @@ status 137; a `--rm` one is removed, as it would have been. Each container
 is a small sealed record (sha256-checked) naming content-addressed blobs for
 its logs and its layer (an OCI-style tar changeset), written blobs first, so
 an interrupted write leaves the previous state; a record or blob that fails
-its check is dropped and reported at start (`wctrd: repaired: …`).
+its check is dropped and reported at start (`wctrd: repaired: …`). Stopping
+`wctrd` (SIGTERM or SIGINT) can take about 20 s: up to 10 s for containers and
+clients, then up to 10 s for modules still compiling (it may then log an
+executor error; with `--relay`, closing the session comes on top). A second signal ends
+it at once, without the rest of the clean stop.
 
 **Restart policies** (`run --restart`, `HostConfig.RestartPolicy`), as
 Docker's: `always` restarts a container whenever it exits and starts it with
