@@ -253,6 +253,18 @@ none), `--storage-quota` (bytes a container may write, `256m`),
 `--max-containers` (`256`), `--insecure-registry host:port` (loopback
 registries are always plain HTTP).
 
+**One `wctrd` per data root.** `wctrd` locks its data root (the operating
+system's lock on `wctrd.lock`, dropped when the process dies, however it
+dies) before it reads or writes anything there. One started while another
+holds the lock waits up to 30 s for it to stop, so that it can replace a
+daemon still stopping, then refuses: `another wctrd uses data root …`. A
+root that cannot be locked (no write access, a filesystem without locks) is
+reported as `cannot lock data root …`, and so is any root on a platform
+without file locks (js, wasip1, plan9), where `wctrd` does not run. The file
+itself means nothing: leave it in place, as removing it under a running
+daemon would let a second one in. A program that embeds the `daemon` package
+gets no lock and has to see to it itself.
+
 API endpoints (shapes of the Docker Engine API v1.47, `/v1.24/`…`/v1.47/`
 prefixes accepted): `GET /_ping`, `GET /version`, `POST /images/create`
 (`fromImage`, `tag`), `GET /images/json`, `GET /images/{name}/json`,
