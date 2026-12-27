@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -60,42 +59,6 @@ func TestListenerKeepsAnotherSocket(t *testing.T) {
 	first.Close()
 	if _, err := os.Lstat(sock); err != nil {
 		t.Fatal("removed another listener's socket:", err)
-	}
-}
-
-// The stopping daemon may remove its socket between the new one's look at it
-// and its removal of it.
-func TestListenStaleSocketRemovedMeanwhile(t *testing.T) {
-	defer func(f func(string) error) { removeStale = f }(removeStale)
-	sock := filepath.Join(shortDir(t), "d.sock")
-	stale := func() {
-		t.Helper()
-		l, err := net.Listen("unix", sock)
-		if err != nil {
-			t.Fatal(err)
-		}
-		l.(*net.UnixListener).SetUnlinkOnClose(false)
-		l.Close()
-	}
-
-	stale()
-	removeStale = func(path string) error {
-		if err := os.Remove(path); err != nil {
-			return err
-		}
-		return os.Remove(path) // it had gone already
-	}
-	l, err := listenUnix(sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	l.Close()
-
-	stale()
-	refused := errors.New("refused")
-	removeStale = func(string) error { return refused }
-	if _, err := listenUnix(sock); !errors.Is(err, refused) {
-		t.Fatal(err)
 	}
 }
 

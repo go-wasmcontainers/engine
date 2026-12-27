@@ -147,8 +147,7 @@ func listenUnix(path string) (net.Listener, error) {
 			c.Close()
 			return nil, fmt.Errorf("another daemon is listening on %s", path)
 		}
-		// The daemon that owned it may remove it first, as it stops.
-		if err := removeStale(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(path); err != nil {
 			return nil, err
 		}
 	}
@@ -204,9 +203,6 @@ func (l *socketListener) Close() error {
 	})
 	return l.Listener.Close()
 }
-
-// removeStale removes a socket nothing answers on; a test replaces it.
-var removeStale = os.Remove
 
 // serveHTTP is (*http.Server).Serve; a test replaces it.
 var serveHTTP = (*http.Server).Serve
