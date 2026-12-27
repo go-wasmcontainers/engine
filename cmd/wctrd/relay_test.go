@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/pem"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -147,5 +149,33 @@ func TestRelayClass(t *testing.T) {
 	defer stop()
 	if !strings.Contains(log.String(), "joined the class network") || strings.Contains(log.String(), "no longer works") {
 		t.Fatal(log.String())
+	}
+}
+
+// TestRelayJoinRefusesRedirect: wctrd's join path gives the code to no one
+// but the address it was told, and says what to do.
+func TestRelayJoinRefusesRedirect(t *testing.T) {
+	var hits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	defer other.Close()
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/elsewhere-marker", http.StatusTemporaryRedirect)
+	}))
+	defer first.Close()
+	dir := t.TempDir()
+	code := filepath.Join(dir, "code")
+	if err := os.WriteFile(code, []byte("SECRET-JOIN-CODE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	_, err := joinRelay(context.Background(), Config{DataRoot: dir, Relay: first.URL, RelayCodeFile: code}, &out)
+	if err == nil || !strings.Contains(err.Error(), "redirects are refused") || !strings.Contains(err.Error(), "--relay") {
+		t.Fatalf("%v", err)
+	}
+	if s := err.Error() + out.String(); strings.Contains(s, "SECRET-JOIN-CODE") || strings.Contains(s, "elsewhere-marker") {
+		t.Errorf("leak: %s", s)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("the redirect target received %d requests", n)
 	}
 }

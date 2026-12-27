@@ -15,11 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"connectrpc.com/connect/v2"
-	"connectrpc.com/connect/v2/connecthttp"
 	"github.com/go-wasmcontainers/relay/driver"
 	v1 "github.com/go-wasmcontainers/relay/gen/relayv1"
-	"github.com/go-wasmcontainers/relay/gen/relayv1/relayv1connect"
 
 	"github.com/go-wasmcontainers/engine/netdriver"
 )
@@ -85,8 +82,9 @@ func (e endpoint) ListenPacket(ctx context.Context, network string, port uint16)
 // session token at the relay's API (base, e.g. https://relay:8443), then
 // connects the data channel (wss://…/v1/data). The token never appears in
 // a URL. hc is the HTTP client (its TLS configuration trusts the relay).
+// No redirect is followed, whatever hc's CheckRedirect says.
 func Join(ctx context.Context, base, code, displayName string, hc *http.Client) (*Joined, error) {
-	join := relayv1connect.NewJoinServiceClient(connect.NewClient(connecthttp.NewTransport(hc, strings.TrimSuffix(base, "/"))))
+	join := joinService(base, hc)
 	r, err := join.Join(ctx, &v1.JoinRequest{JoinCode: code, DisplayName: displayName})
 	if err != nil {
 		return nil, fmt.Errorf("relay: join: %w", err)
@@ -152,7 +150,7 @@ func (j *Joined) Close() error {
 const refreshMargin = 10 * time.Minute
 
 func (j *Joined) refresh(ctx context.Context) {
-	join := relayv1connect.NewJoinServiceClient(connect.NewClient(connecthttp.NewTransport(j.hc, strings.TrimSuffix(j.base, "/"))))
+	join := joinService(j.base, j.hc)
 	exp := time.Unix(j.s.Welcome().GetTokenExpiresUnix(), 0)
 	for {
 		wait := time.Until(exp) - refreshMargin
