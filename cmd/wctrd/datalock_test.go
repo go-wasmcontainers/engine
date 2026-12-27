@@ -74,6 +74,36 @@ func changed(before, after map[string]string) (names []string) {
 	return names
 }
 
+// A daemon told to stop while it waits for the data root returns that refusal
+// and starts nothing. First in the package: were the refusal ignored, later
+// tests would crash before any of them could say why.
+func TestDaemonStoppedWhileWaitingForDataRoot(t *testing.T) {
+	dir := shortDir(t)
+	root := filepath.Join(dir, "data")
+	release, err := datalock.Acquire(context.Background(), root, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	// Should it start all the same, let it return without unlocking anything,
+	// so that the assertions below are what fails.
+	defer func(d time.Duration, h []func()) { shutdownWait, heldUntilExit = d, h }(shutdownWait, heldUntilExit)
+	shutdownWait = 0
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out bytes.Buffer
+	cmd := rootCmd(nil)
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"-H", "unix://" + filepath.Join(dir, "d.sock"), "--data-root", root})
+	if err := cmd.ExecuteContext(ctx); !errors.Is(err, datalock.ErrInUse) || !errors.Is(err, context.Canceled) {
+		t.Errorf("error %v, want the refusal of the data root", err)
+	}
+	if strings.Contains(out.String(), "listening") {
+		t.Error("it serves a data root another holds:", out.String())
+	}
+}
+
 // A daemon started while the one before it still holds the data root waits for
 // it, then serves.
 func TestDaemonWaitsForDataRoot(t *testing.T) {
