@@ -3,6 +3,7 @@ package wasi
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-wasmcontainers/engine/rootfs"
@@ -44,6 +45,8 @@ type GroupLimits struct {
 // Group is a container's process tree.
 type Group struct {
 	lim GroupLimits
+	// lingering counts the closed stream sockets still sending.
+	lingering atomic.Int32
 
 	mu      sync.Mutex
 	next    uint32

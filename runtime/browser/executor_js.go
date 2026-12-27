@@ -332,6 +332,9 @@ func (p *process) finish(r runtime.Result) {
 		}
 		p.res = r
 		close(p.done)
+		if r.Killed || r.TimedOut {
+			p.proc.Abort() // made to end: no peer is waited for
+		}
 		go func() {
 			p.proc.Close() // its descriptors, sockets, host modules
 			if p.onEnd != nil {
