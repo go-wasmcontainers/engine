@@ -320,6 +320,47 @@ func portOf(a net.Addr) uint16 {
 // errLoopbackTaken: the port is taken on the container's own loopback.
 var errLoopbackTaken = fmt.Errorf("on the loopback: %w", syscall.EADDRINUSE)
 
+// listen opens port on every network of eps, on the first one's pick when it
+// is zero; all of them or none.
+func (m *Multi) listen(ctx context.Context, network string, port uint16, eps []NamedEndpoint) (*multiListener, error) {
+	l := &multiListener{m: m, ctx: ctx, network: network, ch: make(chan net.Conn), done: make(chan struct{}), subs: map[Endpoint]net.Listener{}}
+	for i, e := range eps {
+		sub, err := e.Endpoint.Listen(ctx, network, port)
+		if err != nil {
+			l.close()
+			return nil, err
+		}
+		if i == 0 {
+			l.addr = sub.Addr()
+			if port == 0 {
+				port = portOf(sub.Addr())
+			}
+		}
+		l.start(e.Endpoint, sub)
+	}
+	return l, nil
+}
+
+// listenPacket is listen for datagrams.
+func (m *Multi) listenPacket(ctx context.Context, network string, port uint16, eps []NamedEndpoint) (*multiPacket, error) {
+	p := &multiPacket{m: m, ctx: ctx, subs: map[Endpoint]net.PacketConn{}, notify: make(chan struct{})}
+	for i, e := range eps {
+		sub, err := e.Endpoint.ListenPacket(ctx, network, port)
+		if err != nil {
+			p.close()
+			return nil, err
+		}
+		if i == 0 {
+			p.local = sub.LocalAddr()
+			if port == 0 {
+				port = portOf(sub.LocalAddr())
+			}
+		}
+		p.start(e.Endpoint, sub)
+	}
+	return p, nil
+}
+
 // Listen implements Endpoint. A picked port that the container's loopback
 // already holds is kept aside while another is picked, so the next pick
 // differs; a port asked for by number is refused.
@@ -339,20 +380,12 @@ func (m *Multi) Listen(ctx context.Context, network string, port uint16) (net.Li
 	asked := port
 	for {
 		port = asked
-		l := &multiListener{m: m, ctx: ctx, network: network, ch: make(chan net.Conn), done: make(chan struct{}), subs: map[Endpoint]net.Listener{}}
-		for i, e := range eps {
-			sub, err := e.Endpoint.Listen(ctx, network, port)
-			if err != nil {
-				l.close()
-				return nil, err
-			}
-			if i == 0 {
-				l.addr = sub.Addr()
-				if port == 0 {
-					port = portOf(sub.Addr())
-				}
-			}
-			l.start(e.Endpoint, sub)
+		l, err := m.listen(ctx, network, port, eps)
+		if err != nil {
+			return nil, err
+		}
+		if port == 0 {
+			port = portOf(l.addr)
 		}
 		// Open for the container itself too, as on any network added: a
 		// network where the port is taken is skipped.
@@ -479,20 +512,12 @@ func (m *Multi) ListenPacket(ctx context.Context, network string, port uint16) (
 	asked := port
 	for {
 		port = asked
-		p := &multiPacket{m: m, ctx: ctx, subs: map[Endpoint]net.PacketConn{}, notify: make(chan struct{})}
-		for i, e := range eps {
-			sub, err := e.Endpoint.ListenPacket(ctx, network, port)
-			if err != nil {
-				p.close()
-				return nil, err
-			}
-			if i == 0 {
-				p.local = sub.LocalAddr()
-				if port == 0 {
-					port = portOf(sub.LocalAddr())
-				}
-			}
-			p.start(e.Endpoint, sub)
+		p, err := m.listenPacket(ctx, network, port, eps)
+		if err != nil {
+			return nil, err
+		}
+		if port == 0 {
+			port = portOf(p.local)
 		}
 		sub, err := m.lo.ListenPacket(ctx, network, port)
 		if errors.Is(err, syscall.EADDRINUSE) {
