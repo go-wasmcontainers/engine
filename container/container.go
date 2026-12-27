@@ -158,7 +158,10 @@ type Container struct {
 	// killPending is a kill that arrived while running but before proc
 	// was attached; Start delivers it.
 	killPending bool
-	changed     chan struct{}
+	// forced is closed by the first kill of a run: nothing that run left to
+	// drain is waited for any more.
+	forced  chan struct{}
+	changed chan struct{}
 	// The restart policy's state (restart.go): stopped by a user, restarts
 	// so far, the current delay, and the pending restart.
 	manualStop   bool
@@ -731,6 +734,8 @@ func (m *Manager) start(ctx context.Context, c *Container, auto bool) error {
 		}
 	}
 	c.state = Running
+	forced := make(chan struct{})
+	c.forced = forced
 	c.startedAt = time.Now().UTC()
 	c.finishedAt = time.Time{}
 	c.errMsg, c.exitCode, c.timedOut = "", 0, false
@@ -738,10 +743,16 @@ func (m *Manager) start(ctx context.Context, c *Container, auto bool) error {
 	c.mu.Unlock()
 	m.schedule(c)
 
-	detach := func() {
+	detach := func(drainUntil time.Time) {
 		endStdio()
 		if ports != nil {
-			ports.Close() // the host ports are free again, as Docker frees them at stop
+			// The host ports are free again, as Docker frees them at stop. A
+			// container that ended by itself first has what it wrote copied out.
+			if drainUntil.IsZero() {
+				ports.Close()
+			} else {
+				ports.Drain(drainUntil, forced)
+			}
 		}
 		if ep != nil {
 			ep.Detach() // its listeners go; the name keeps its address
@@ -749,7 +760,7 @@ func (m *Manager) start(ctx context.Context, c *Container, auto bool) error {
 	}
 	proc, err := m.opt.Executor.Start(ctx, spec)
 	if err != nil {
-		detach()
+		detach(time.Time{})
 		code := runtime.ExitNoExec
 		if errors.Is(err, runtime.ErrNotFound) {
 			code = runtime.ExitMissing
@@ -781,7 +792,7 @@ func (m *Manager) start(ctx context.Context, c *Container, auto bool) error {
 		if res.ExitCode == runtime.ExitTrap && res.Error != "" && spec.Stderr != nil {
 			fmt.Fprintf(spec.Stderr, "wctr: the module trapped: %s\n", res.Error)
 		}
-		detach()
+		detach(res.DrainUntil)
 		c.finish(res)
 		m.exitedAfterRun(c)
 	}()
@@ -1045,6 +1056,13 @@ func (c *Container) kill() bool {
 	if c.state != Running {
 		c.mu.Unlock()
 		return false
+	}
+	if c.forced != nil {
+		select {
+		case <-c.forced:
+		default:
+			close(c.forced)
+		}
 	}
 	p := c.proc
 	if p == nil {

@@ -131,7 +131,9 @@ type sock struct {
 	aErr     error
 	dgrams   []dgram
 	dq       []dgram // datagrams to send
+	sending  bool    // one taken from dq is being written
 	closed   bool
+	sent     chan struct{} // closed when the sending goroutine has returned
 }
 
 type dgram struct {
@@ -184,6 +186,8 @@ func (p *Proc) Close() {
 	}
 	p.closed = true
 	p.childMu.Unlock()
+	p.endBy = time.Now().Add(DrainTimeout)
+	close(p.ending)
 	p.host.closeAll()
 	p.cfg.Group.unregister(p)
 	n := p.net
@@ -199,6 +203,9 @@ func (p *Proc) Close() {
 	for _, f := range all {
 		p.release(f)
 	}
+	// What the guest had sent is in the network's hands before the process is
+	// reported gone and its network can be taken down.
+	p.sends.Wait()
 }
 
 func (p *Proc) closeSock(s *sock) {
@@ -214,10 +221,14 @@ func (p *Proc) closeSock(s *sock) {
 	}
 	s.accepted = nil
 	n.changed()
-	l, c, pc := s.listener, s.conn, s.pc
+	l, c, pc, sent := s.listener, s.conn, s.pc, s.sent
+	queued := len(s.dq) > 0 || s.sending || len(s.wbuf) > 0 && s.wErr == nil
 	n.mu.Unlock()
 	if l != nil {
 		l.Close()
+	}
+	if queued && p.linger(c, pc, sent) {
+		return // the lingering goroutine closes the connection
 	}
 	if c != nil {
 		c.Close()
@@ -225,6 +236,87 @@ func (p *Proc) closeSock(s *sock) {
 	if pc != nil {
 		pc.Close()
 	}
+}
+
+// lingerTimeout bounds how long a socket a running guest closed is kept to
+// send what was queued on it.
+var lingerTimeout = 10 * time.Second
+
+// DrainTimeout bounds how long a process that ended by itself takes to send
+// what its sockets still hold: one deadline for all of them. A process that
+// is made to end (Abort) takes none.
+var DrainTimeout = time.Second
+
+// maxLingering is the closed stream sockets one container may have still
+// sending; one more is closed at once.
+const maxLingering = 128
+
+// Abort says the process is being made to end: nothing is waited for any
+// more, including a wait already started. It may be called at any time.
+func (p *Proc) Abort() { p.abortOnce.Do(func() { close(p.abort) }) }
+
+// within is sent, closed early once waiting for it has to stop: after
+// lingerTimeout, at the process's own deadline once it ends, or on Abort.
+// None of this depends on the socket honouring a deadline.
+func (p *Proc) within(sent <-chan struct{}) <-chan struct{} {
+	out := make(chan struct{})
+	go func() {
+		defer close(out)
+		limit := time.NewTimer(lingerTimeout)
+		defer limit.Stop()
+		ending := p.ending
+		var drained <-chan time.Time
+		for {
+			select {
+			case <-sent:
+			case <-p.abort:
+			case <-limit.C:
+			case <-drained:
+			case <-ending:
+				ending = nil
+				drained = time.After(time.Until(p.endBy))
+				continue
+			}
+			return
+		}
+	}()
+	return out
+}
+
+// linger lets a closed socket's sender finish, for as long as within allows:
+// close(2) does not discard what send(2) accepted. It reports whether the
+// stream connection c is now its own to close.
+//
+// A datagram socket is waited for instead, so that its port is free again
+// when close returns. A socket that takes no deadline is not waited for.
+func (p *Proc) linger(c net.Conn, pc net.PacketConn, sent <-chan struct{}) bool {
+	sent = p.within(sent)
+	deadline := time.Now().Add(lingerTimeout)
+	if pc != nil {
+		if c != nil && c.SetWriteDeadline(deadline) != nil {
+			return false
+		}
+		if pc.SetWriteDeadline(deadline) == nil {
+			<-sent
+		}
+		return false
+	}
+	if c.SetWriteDeadline(deadline) != nil {
+		return false
+	}
+	lingering := &p.cfg.Group.lingering
+	if lingering.Add(1) > maxLingering {
+		lingering.Add(-1)
+		return false
+	}
+	p.sends.Add(1)
+	go func() {
+		defer p.sends.Done()
+		defer lingering.Add(-1)
+		<-sent
+		c.Close()
+	}()
+	return true
 }
 
 // sockErrno maps a network error to an errno.
@@ -599,10 +691,12 @@ func (p *Proc) startStream(s *sock, c net.Conn) {
 	s.conn = c
 	s.local = unmapAP(addrPortOf(c.LocalAddr()))
 	s.peer = unmapAP(addrPortOf(c.RemoteAddr()))
+	sent := make(chan struct{})
+	s.sent = sent
 	n.changed()
 	n.mu.Unlock()
 	go p.streamReader(s, c)
-	go p.streamWriter(s, c)
+	go func() { defer close(sent); p.streamWriter(s, c); p.flushStream(s, c) }()
 }
 
 func (p *Proc) streamReader(s *sock, c net.Conn) {
@@ -693,10 +787,12 @@ func (p *Proc) startPacket(s *sock, pc net.PacketConn, conn net.Conn) {
 		s.local = unmapAP(addrPortOf(pc.LocalAddr()))
 		s.local = netip.AddrPortFrom(p.cfg.Net.Addr(), s.local.Port())
 	}
+	sent := make(chan struct{})
+	s.sent = sent
 	n.changed()
 	n.mu.Unlock()
 	go p.packetReader(s, pc, conn)
-	go p.packetSender(s, pc, conn)
+	go func() { defer close(sent); p.packetSender(s, pc, conn); p.flushPacket(s, pc, conn) }()
 }
 
 func (p *Proc) packetReader(s *sock, pc net.PacketConn, conn net.Conn) {
@@ -751,23 +847,54 @@ func (p *Proc) packetSender(s *sock, pc net.PacketConn, conn net.Conn) {
 		}
 		d := s.dq[0]
 		s.dq = s.dq[1:]
+		s.sending = true // still queued, as far as close is concerned
 		n.changed()
 		n.mu.Unlock()
-		var err error
-		switch {
-		case conn != nil && (!d.addr.IsValid() || d.addr == s.peer):
-			_, err = conn.Write(d.b)
-		case pc != nil:
-			_, err = pc.WriteTo(d.b, net.UDPAddrFromAddrPort(d.addr))
-		default:
-			err = syscall.EISCONN // a connected socket whose driver sends to its peer only
-		}
-		if err != nil {
+		if err := sendDatagram(s, pc, conn, d); err != nil {
 			n.mu.Lock()
 			s.wErr = err // reported by the next send, as an ICMP error would be
 			n.changed()
 			n.mu.Unlock()
 		}
+		n.mu.Lock()
+		s.sending = false
+		n.mu.Unlock()
+	}
+}
+
+func sendDatagram(s *sock, pc net.PacketConn, conn net.Conn, d dgram) (err error) {
+	switch {
+	case conn != nil && (!d.addr.IsValid() || d.addr == s.peer):
+		_, err = conn.Write(d.b)
+	case pc != nil:
+		_, err = pc.WriteTo(d.b, net.UDPAddrFromAddrPort(d.addr))
+	default:
+		err = syscall.EISCONN // a connected socket whose driver sends to its peer only
+	}
+	return err
+}
+
+// flushStream and flushPacket run once a socket's sender has returned: what
+// the guest queued before closing is still sent, as close(2) does.
+func (p *Proc) flushStream(s *sock, c net.Conn) {
+	n := p.net
+	n.mu.Lock()
+	rest := s.wbuf
+	s.wbuf = nil
+	n.mu.Unlock()
+	if len(rest) > 0 {
+		c.Write(rest)
+	}
+}
+
+func (p *Proc) flushPacket(s *sock, pc net.PacketConn, conn net.Conn) {
+	n := p.net
+	n.mu.Lock()
+	rest := s.dq
+	s.dq = nil
+	n.mu.Unlock()
+	for _, d := range rest {
+		sendDatagram(s, pc, conn, d)
 	}
 }
 

@@ -20,6 +20,8 @@ import (
 //   - A listener or a datagram socket is open on every network, as one
 //     bound to 0.0.0.0 is, networks added while it is open included (a
 //     network where its port is taken is skipped).
+//   - A dial or a datagram to a loopback address stays in the container
+//     (see loopback.go).
 //   - A dial goes out through the network whose prefix holds the address
 //     (an endpoint with a Prefix method), else through the first network
 //     that reaches it.
@@ -36,6 +38,8 @@ type Multi struct {
 	eps      []NamedEndpoint
 	ls       map[*multiListener]struct{}
 	ps       map[*multiPacket]struct{}
+
+	lo Endpoint // the private loopback network (loopback.go)
 }
 
 // NamedEndpoint is a Multi's endpoint on one network.
@@ -46,7 +50,7 @@ type NamedEndpoint struct {
 
 // NewMulti returns a Multi on no network.
 func NewMulti() *Multi {
-	return &Multi{ls: map[*multiListener]struct{}{}, ps: map[*multiPacket]struct{}{}}
+	return &Multi{ls: map[*multiListener]struct{}{}, ps: map[*multiPacket]struct{}{}, lo: newLoopback()}
 }
 
 // Add puts the container on another network.
@@ -146,7 +150,8 @@ func (m *Multi) Addr() netip.Addr {
 type prefixed interface{ Prefix() netip.Prefix }
 
 // route picks the endpoint whose network holds a (the first for the
-// loopback and unspecified addresses); nil when no prefix says.
+// loopback and unspecified addresses, which Multi answers itself before
+// asking); nil when no prefix says.
 func route(eps []NamedEndpoint, a netip.Addr) Endpoint {
 	a = a.Unmap()
 	if len(eps) == 0 {
@@ -173,6 +178,9 @@ func (m *Multi) Dial(ctx context.Context, network string, addr netip.AddrPort) (
 	if len(eps) == 0 {
 		return nil, syscall.ENETDOWN
 	}
+	if ep := m.self(eps, addr.Addr()); ep != nil {
+		return ep.Dial(ctx, network, addr)
+	}
 	if ep := route(eps, addr.Addr()); ep != nil {
 		return ep.Dial(ctx, network, addr)
 	}
@@ -198,6 +206,9 @@ func (m *Multi) Resolve(ctx context.Context, name string) ([]netip.Addr, error) 
 	}
 	if a, err := netip.ParseAddr(name); err == nil {
 		return []netip.Addr{a}, nil // a literal asks nobody
+	}
+	if localhost(name) {
+		return []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1})}, nil
 	}
 	var out []netip.Addr
 	var first error
@@ -293,7 +304,7 @@ func (m *Multi) Detach() error {
 	for _, e := range eps {
 		err = errors.Join(err, e.Endpoint.Detach())
 	}
-	return err
+	return errors.Join(err, m.lo.Detach())
 }
 
 func portOf(a net.Addr) uint16 {
@@ -306,10 +317,12 @@ func portOf(a net.Addr) uint16 {
 	return 0
 }
 
-// Listen implements Endpoint.
-func (m *Multi) Listen(ctx context.Context, network string, port uint16) (net.Listener, error) {
-	m.op.Lock()
-	defer m.op.Unlock()
+// errLoopbackTaken: the port is taken on the container's own loopback.
+var errLoopbackTaken = fmt.Errorf("on the loopback: %w", syscall.EADDRINUSE)
+
+// listen opens port on every network of eps, on the first one's pick when it
+// is zero; all of them or none. The caller holds m.op.
+func (m *Multi) listen(ctx context.Context, network string, port uint16) (*multiListener, error) {
 	eps := m.Endpoints()
 	if len(eps) == 0 {
 		return nil, syscall.ENETDOWN
@@ -329,11 +342,74 @@ func (m *Multi) Listen(ctx context.Context, network string, port uint16) (net.Li
 		}
 		l.start(e.Endpoint, sub)
 	}
-	l.port = port
-	m.mu.Lock()
-	m.ls[l] = struct{}{}
-	m.mu.Unlock()
 	return l, nil
+}
+
+// listenPacket is listen for datagrams.
+func (m *Multi) listenPacket(ctx context.Context, network string, port uint16) (*multiPacket, error) {
+	eps := m.Endpoints()
+	if len(eps) == 0 {
+		return nil, syscall.ENETDOWN
+	}
+	p := &multiPacket{m: m, ctx: ctx, subs: map[Endpoint]net.PacketConn{}, notify: make(chan struct{})}
+	for i, e := range eps {
+		sub, err := e.Endpoint.ListenPacket(ctx, network, port)
+		if err != nil {
+			p.close()
+			return nil, err
+		}
+		if i == 0 {
+			p.local = sub.LocalAddr()
+			if port == 0 {
+				port = portOf(sub.LocalAddr())
+			}
+		}
+		p.start(e.Endpoint, sub)
+	}
+	return p, nil
+}
+
+// Listen implements Endpoint. A picked port that the container's loopback
+// already holds is kept aside while another is picked, so the next pick
+// differs; a port asked for by number is refused.
+func (m *Multi) Listen(ctx context.Context, network string, port uint16) (net.Listener, error) {
+	m.op.Lock()
+	defer m.op.Unlock()
+	var held []*multiListener
+	defer func() {
+		for _, h := range held {
+			h.close()
+		}
+	}()
+	asked := port
+	for {
+		port = asked
+		l, err := m.listen(ctx, network, port)
+		if err != nil {
+			return nil, err
+		}
+		if port == 0 {
+			port = portOf(l.addr)
+		}
+		// Open for the container itself too, as on any network added: a
+		// network where the port is taken is skipped.
+		sub, err := m.lo.Listen(ctx, network, port)
+		if errors.Is(err, syscall.EADDRINUSE) {
+			held = append(held, l)
+			if asked != 0 || len(held) > MaxSockets {
+				return nil, errLoopbackTaken
+			}
+			continue
+		}
+		if err == nil {
+			l.start(m.lo, sub)
+		}
+		l.port = port
+		m.mu.Lock()
+		m.ls[l] = struct{}{}
+		m.mu.Unlock()
+		return l, nil
+	}
 }
 
 type multiListener struct {
@@ -419,37 +495,47 @@ func (l *multiListener) Close() error {
 
 func (l *multiListener) Addr() net.Addr { return l.addr }
 
-// ListenPacket implements Endpoint.
+// ListenPacket implements Endpoint; a port the loopback holds is treated as
+// Listen treats it.
 func (m *Multi) ListenPacket(ctx context.Context, network string, port uint16) (net.PacketConn, error) {
 	if network != "udp" {
 		return nil, syscall.EPROTOTYPE
 	}
 	m.op.Lock()
 	defer m.op.Unlock()
-	eps := m.Endpoints()
-	if len(eps) == 0 {
-		return nil, syscall.ENETDOWN
-	}
-	p := &multiPacket{m: m, ctx: ctx, subs: map[Endpoint]net.PacketConn{}, notify: make(chan struct{})}
-	for i, e := range eps {
-		sub, err := e.Endpoint.ListenPacket(ctx, network, port)
+	var held []*multiPacket
+	defer func() {
+		for _, h := range held {
+			h.close()
+		}
+	}()
+	asked := port
+	for {
+		port = asked
+		p, err := m.listenPacket(ctx, network, port)
 		if err != nil {
-			p.close()
 			return nil, err
 		}
-		if i == 0 {
-			p.local = sub.LocalAddr()
-			if port == 0 {
-				port = portOf(sub.LocalAddr())
-			}
+		if port == 0 {
+			port = portOf(p.local)
 		}
-		p.start(e.Endpoint, sub)
+		sub, err := m.lo.ListenPacket(ctx, network, port)
+		if errors.Is(err, syscall.EADDRINUSE) {
+			held = append(held, p)
+			if asked != 0 || len(held) > MaxSockets {
+				return nil, errLoopbackTaken
+			}
+			continue
+		}
+		if err == nil {
+			p.start(m.lo, sub)
+		}
+		p.port = port
+		m.mu.Lock()
+		m.ps[p] = struct{}{}
+		m.mu.Unlock()
+		return p, nil
 	}
-	p.port = port
-	m.mu.Lock()
-	m.ps[p] = struct{}{}
-	m.mu.Unlock()
-	return p, nil
 }
 
 // multiReadBuffer is what one network's datagram reader reads into: the
@@ -565,10 +651,14 @@ func (p *multiPacket) WriteTo(b []byte, addr net.Addr) (int, error) {
 		return 0, &net.OpError{Op: "write", Net: "udp", Err: net.InvalidAddrError("not a UDP address")}
 	}
 	eps := p.m.Endpoints()
-	ep := route(eps, ua.AddrPort().Addr())
+	self := p.m.self(eps, ua.AddrPort().Addr())
+	ep := self
+	if ep == nil {
+		ep = route(eps, ua.AddrPort().Addr())
+	}
 	p.mu.Lock()
 	sub := p.subs[ep]
-	if sub == nil { // no prefix says: the first network still open
+	if sub == nil && self == nil { // no prefix says: the first network still open
 		for _, e := range eps {
 			if s := p.subs[e.Endpoint]; s != nil {
 				sub = s
