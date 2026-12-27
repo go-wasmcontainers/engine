@@ -321,8 +321,12 @@ func portOf(a net.Addr) uint16 {
 var errLoopbackTaken = fmt.Errorf("on the loopback: %w", syscall.EADDRINUSE)
 
 // listen opens port on every network of eps, on the first one's pick when it
-// is zero; all of them or none.
-func (m *Multi) listen(ctx context.Context, network string, port uint16, eps []NamedEndpoint) (*multiListener, error) {
+// is zero; all of them or none. The caller holds m.op.
+func (m *Multi) listen(ctx context.Context, network string, port uint16) (*multiListener, error) {
+	eps := m.Endpoints()
+	if len(eps) == 0 {
+		return nil, syscall.ENETDOWN
+	}
 	l := &multiListener{m: m, ctx: ctx, network: network, ch: make(chan net.Conn), done: make(chan struct{}), subs: map[Endpoint]net.Listener{}}
 	for i, e := range eps {
 		sub, err := e.Endpoint.Listen(ctx, network, port)
@@ -342,7 +346,11 @@ func (m *Multi) listen(ctx context.Context, network string, port uint16, eps []N
 }
 
 // listenPacket is listen for datagrams.
-func (m *Multi) listenPacket(ctx context.Context, network string, port uint16, eps []NamedEndpoint) (*multiPacket, error) {
+func (m *Multi) listenPacket(ctx context.Context, network string, port uint16) (*multiPacket, error) {
+	eps := m.Endpoints()
+	if len(eps) == 0 {
+		return nil, syscall.ENETDOWN
+	}
 	p := &multiPacket{m: m, ctx: ctx, subs: map[Endpoint]net.PacketConn{}, notify: make(chan struct{})}
 	for i, e := range eps {
 		sub, err := e.Endpoint.ListenPacket(ctx, network, port)
@@ -367,10 +375,6 @@ func (m *Multi) listenPacket(ctx context.Context, network string, port uint16, e
 func (m *Multi) Listen(ctx context.Context, network string, port uint16) (net.Listener, error) {
 	m.op.Lock()
 	defer m.op.Unlock()
-	eps := m.Endpoints()
-	if len(eps) == 0 {
-		return nil, syscall.ENETDOWN
-	}
 	var held []*multiListener
 	defer func() {
 		for _, h := range held {
@@ -380,7 +384,7 @@ func (m *Multi) Listen(ctx context.Context, network string, port uint16) (net.Li
 	asked := port
 	for {
 		port = asked
-		l, err := m.listen(ctx, network, port, eps)
+		l, err := m.listen(ctx, network, port)
 		if err != nil {
 			return nil, err
 		}
@@ -499,10 +503,6 @@ func (m *Multi) ListenPacket(ctx context.Context, network string, port uint16) (
 	}
 	m.op.Lock()
 	defer m.op.Unlock()
-	eps := m.Endpoints()
-	if len(eps) == 0 {
-		return nil, syscall.ENETDOWN
-	}
 	var held []*multiPacket
 	defer func() {
 		for _, h := range held {
@@ -512,7 +512,7 @@ func (m *Multi) ListenPacket(ctx context.Context, network string, port uint16) (
 	asked := port
 	for {
 		port = asked
-		p, err := m.listenPacket(ctx, network, port, eps)
+		p, err := m.listenPacket(ctx, network, port)
 		if err != nil {
 			return nil, err
 		}
