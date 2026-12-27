@@ -429,6 +429,8 @@ wait on, so the browser's engine worker keeps its event loop.
   and addresses; the refusal, its reason and time are still shown).
 - `--network none` (and `--wasi wazero`) gives no sockets: `sock_open`
   fails with `ENOTSUP`. `--network host` is refused.
+- What a guest sent before closing a socket (or exiting) is still sent, as
+  `close(2)` does, for at most 10 s if the peer does not take it.
 
 ### Published ports
 
@@ -446,6 +448,11 @@ container through the container's own endpoint, at `127.0.0.1:PORT` — the
 port is reached on whichever of its networks the guest listens. Bytes are
 copied both ways, half-closes included (Docker's userland proxy, not
 iptables); UDP keeps one session per client, ended after 90 s of silence.
+
+Loopback (`127.0.0.0/8`, `::1`, `localhost`) is the container itself: it is
+served by the engine and never sent to a relay. A container attached only to
+relay networks sees a published connection come from a link-local
+`169.254.127.x` address.
 
 - **⛔ A binding without an address listens on `127.0.0.1`, not on every
   address as Docker does.** `-p 8080:80` makes a lab's container reachable

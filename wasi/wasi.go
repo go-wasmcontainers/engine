@@ -320,6 +320,8 @@ type Proc struct {
 	children  []*Child
 	childWake chan struct{} // closed and replaced at each child exit
 	closed    bool
+	// sends counts the closed sockets still sending what was queued on them.
+	sends sync.WaitGroup
 	// stdin is cfg.Stdin, wrapped (nil: an empty stdin).
 	stdin *Stdin
 }
