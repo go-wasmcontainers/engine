@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,7 +65,8 @@ func TestAcquireError(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	roots := []string{file}
+	// Each root, and the path that could not be used.
+	roots := map[string]string{file: file}
 	if runtime.GOOS != "windows" {
 		// A lock file that cannot be opened.
 		root := filepath.Join(dir, "data")
@@ -74,13 +76,18 @@ func TestAcquireError(t *testing.T) {
 		if err := os.Symlink(filepath.Join(dir, "missing", "x"), filepath.Join(root, Name)); err != nil {
 			t.Fatal(err)
 		}
-		roots = append(roots, root)
+		roots[root] = filepath.Join(root, Name)
 	}
-	for _, root := range roots {
-		release, err := Acquire(context.Background(), root, time.Hour, mustNotWait(t))
+	for root, path := range roots {
+		// No wait: a failure taken for a held lock must not hang the test.
+		release, err := Acquire(context.Background(), root, 0, mustNotWait(t))
 		if release != nil || err == nil || errors.Is(err, ErrInUse) ||
 			!strings.Contains(err.Error(), "cannot lock data root "+root) {
 			t.Fatalf("%s: %v", root, err)
+		}
+		var failed *fs.PathError
+		if !errors.As(err, &failed) || failed.Path != path {
+			t.Fatalf("%s: %v, want the failure of %s", root, err, path)
 		}
 	}
 }
