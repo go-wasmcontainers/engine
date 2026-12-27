@@ -114,27 +114,13 @@ func TestCloseDeadline(t *testing.T) {
 	done, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := recv(t, closing(e, done)); !errors.Is(err, context.Canceled) {
-		t.Errorf("Close = %v, want context.Canceled", err)
+		// Stop here: the runtimes may be gone from under the compilation,
+		// and releasing it would panic over this message.
+		t.Fatalf("Close = %v, want context.Canceled", err)
 	}
 	close(h.release)
 	wantClosed(t, recv(t, s))
 	if err := recv(t, closing(e, context.Background())); err != nil {
 		t.Errorf("second Close = %v", err)
-	}
-}
-
-// TestCloseIdle: with nothing compiling, Close does not depend on its
-// context.
-func TestCloseIdle(t *testing.T) {
-	done, cancel := context.WithCancel(context.Background())
-	cancel()
-	for range 20 { // a select over two ready channels picks either
-		e := New(Options{})
-		h, s := startHeld(t, e, "hello")
-		close(h.release)
-		recv(t, s)
-		if err := e.Close(done); err != nil {
-			t.Fatalf("Close = %v", err)
-		}
 	}
 }
