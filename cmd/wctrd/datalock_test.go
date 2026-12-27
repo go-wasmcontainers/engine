@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -191,6 +193,125 @@ func TestUnfinishedShutdownKeepsDataRoot(t *testing.T) {
 	}
 }
 
+// badClose is a listener whose Close reports a failure.
+type badClose struct{ net.Listener }
+
+func (l badClose) Close() error {
+	l.Listener.Close()
+	return errors.New("close failed")
+}
+
+// The data root is unlocked only after a shutdown that completed: not when
+// serving failed, nor when either the server or the time allowed says no.
+func TestDataRootKeptWithoutCompletedShutdown(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		wait  time.Duration
+		serve func(*http.Server, net.Listener) error
+		ping  bool // the server must hold the listener before the stop
+		want  string
+	}{
+		{"serving failed", time.Minute, func(*http.Server, net.Listener) error { return errors.New("serving failed") }, false, "serving failed"},
+		// http.Server.Shutdown with nothing to close succeeds even when
+		// its time is already up.
+		{"no time left", 0, (*http.Server).Serve, false, ""},
+		{"the server says no", time.Minute, func(s *http.Server, l net.Listener) error { return s.Serve(badClose{l}) }, true, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			defer func(d time.Duration, f func(*http.Server, net.Listener) error, h []func()) {
+				shutdownWait, serveHTTP = d, f
+				for _, release := range heldUntilExit[len(h):] {
+					release()
+				}
+				heldUntilExit = h
+			}(shutdownWait, serveHTTP, heldUntilExit)
+			shutdownWait, serveHTTP = c.wait, c.serve
+			dir := shortDir(t)
+			sock := filepath.Join(dir, "d.sock")
+			ready := make(chan string, 1)
+			cmd := rootCmd(ready)
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs([]string{"-H", "unix://" + sock, "--data-root", filepath.Join(dir, "data")})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			held := len(heldUntilExit)
+			go func() { done <- cmd.ExecuteContext(ctx) }()
+			<-ready
+			if c.ping {
+				client := &http.Client{Transport: &http.Transport{
+					DisableKeepAlives: true,
+					DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+						return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+					},
+				}}
+				res, err := client.Get("http://d/_ping")
+				if err != nil {
+					t.Fatal(err)
+				}
+				res.Body.Close()
+			}
+			if c.want == "" {
+				cancel()
+			}
+			if err := <-done; (err == nil) != (c.want == "") || err != nil && !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("error %v, want %q\n%s", err, c.want, out.String())
+			}
+			if len(heldUntilExit) != held+1 {
+				t.Error("the data root was unlocked")
+			}
+		})
+	}
+}
+
+func TestRemoveStale(t *testing.T) {
+	dir := t.TempDir()
+	if err := removeStale(filepath.Join(dir, "gone")); err != nil {
+		t.Fatalf("an already removed socket: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeStale(dir); err == nil {
+		t.Fatal("a directory that cannot be removed was reported removed")
+	}
+}
+
+// A stale socket that cannot be removed is reported as such, not as whatever
+// fails next.
+func TestStaleSocketNotRemovable(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("directory permissions do not prevent a removal here")
+	}
+	dir, err := os.MkdirTemp("", "w") // short: unix socket paths are limited
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "s")
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.(*net.UnixListener).SetUnlinkOnClose(false)
+	l.Close()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+
+	got, err := listenUnix(path)
+	if err == nil {
+		got.Close()
+	}
+	var pe *fs.PathError
+	if !errors.As(err, &pe) || pe.Op != "remove" {
+		t.Fatalf("err = %v, want the failed removal", err)
+	}
+}
+
 func TestSecondDaemonOnSameDataRoot(t *testing.T) {
 	layout := filepath.Join(shortDir(t), "layout")
 	testutil.WriteLayout(t, layout, testutil.BuildContent(
@@ -227,11 +348,25 @@ func TestSecondDaemonOnSameDataRoot(t *testing.T) {
 	defer func(d time.Duration) { lockWait = d }(lockWait)
 	lockWait = 300 * time.Millisecond
 
-	for _, second := range []struct{ name, sock string }{
-		{"another socket", filepath.Join(dir, "b.sock")},
-		{"the same socket", sock},
+	inUse := "another wctrd uses data root " + root
+	const advice = "Stop it, or use another --data-root"
+	for _, second := range []struct {
+		name, sock string
+		unlocked   bool // the running daemon holds no lock, as up to v0.53.3
+		want       []string
+	}{
+		{"another socket", filepath.Join(dir, "b.sock"), false, []string{inUse, advice}},
+		{"the same socket", sock, false, []string{inUse, advice}},
+		// Last: it takes the lock file from the running daemon.
+		{"the same socket, no lock held", sock, true, []string{"another daemon is listening on " + sock}},
 	} {
 		t.Run(second.name, func(t *testing.T) {
+			if second.unlocked {
+				// The next daemon locks a new file of the same name.
+				if err := os.Remove(filepath.Join(root, datalock.Name)); err != nil {
+					t.Skip("a locked file cannot be removed here:", err)
+				}
+			}
 			ready := make(chan string, 1)
 			cmd := rootCmd(ready)
 			var out bytes.Buffer
@@ -248,9 +383,10 @@ func TestSecondDaemonOnSameDataRoot(t *testing.T) {
 				cancel()
 				<-done
 			case err := <-done:
-				want := "another wctrd uses data root " + root
-				if err == nil || !strings.Contains(err.Error(), want) {
-					t.Errorf("error %v, want %q", err, want)
+				for _, want := range second.want {
+					if err == nil || !strings.Contains(err.Error(), want) {
+						t.Errorf("error %v, want %q", err, want)
+					}
 				}
 			}
 			if d := changed(before, tree(t, root)); d != nil {

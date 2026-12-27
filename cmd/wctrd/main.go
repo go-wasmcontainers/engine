@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -112,7 +113,7 @@ func rootCmd(ready chan<- string) *cobra.Command {
 	}
 	f := cmd.Flags()
 	f.StringVarP(&cfg.Host, "host", "H", "unix://"+api.DefaultSocket, "unix socket to listen on (unix:///path)")
-	f.StringVar(&cfg.DataRoot, "data-root", defaultDataRoot(), "directory holding the image store")
+	f.StringVar(&cfg.DataRoot, "data-root", defaultDataRoot(), "directory holding images, containers, volumes, networks and the relay session token")
 	f.StringVar(&cfg.Memory, "memory", "256m", "default linear-memory limit per container")
 	f.DurationVar(&cfg.Timeout, "run-timeout", 10*time.Minute, "wall-clock limit of one container run (0 = none)")
 	f.StringSliceVar(&cfg.Insecure, "insecure-registry", nil, "registry host:port reached over plain HTTP (loopback always is)")
@@ -124,6 +125,15 @@ func rootCmd(ready chan<- string) *cobra.Command {
 	f.StringVar(&cfg.RelayNetwork, "relay-network", "class", "name of the class network (run --network NAME)")
 	f.StringVar(&cfg.RelayCA, "relay-ca", "", "PEM file of the CA that signed the relay's certificate (wctr-relay ca export)")
 	return cmd
+}
+
+// removeStale removes a socket nobody answers on; that it is already gone,
+// removed by its owner meanwhile, is no failure.
+func removeStale(path string) error {
+	if err := os.Remove(path); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // listenUnix binds the socket inside a fresh 0700 directory next to its
@@ -147,7 +157,7 @@ func listenUnix(path string) (net.Listener, error) {
 			c.Close()
 			return nil, fmt.Errorf("another daemon is listening on %s", path)
 		}
-		if err := os.Remove(path); err != nil {
+		if err := removeStale(path); err != nil {
 			return nil, err
 		}
 	}
@@ -172,15 +182,15 @@ func listenUnix(path string) (net.Listener, error) {
 		l.Close()
 		return nil, err
 	}
+	// Which file is ours, for Close, read before the rename: at path it could
+	// already be another's. A nil own matches nothing. Windows reads a file's
+	// identity at its first comparison, hence the one here.
+	own, _ := os.Lstat(staged)
+	os.SameFile(own, own)
 	if err := os.Rename(staged, path); err != nil {
 		l.Close()
 		return nil, err
 	}
-	// Which file is ours, for Close. A nil own (it is already gone) matches
-	// nothing. Windows reads a file's identity at its first comparison, hence
-	// the one here.
-	own, _ := os.Lstat(path)
-	os.SameFile(own, own)
 	return &socketListener{Listener: l, path: path, own: own}, nil
 }
 
@@ -274,6 +284,12 @@ func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) 
 			heldUntilExit = append(heldUntilExit, release)
 		}
 	}()
+	// A wctrd up to v0.53.3 takes no lock: one that answers on the socket
+	// is refused here, before anything in its data root is written.
+	if c, err := net.DialTimeout("unix", u.Path, time.Second); err == nil {
+		c.Close()
+		return fmt.Errorf("another daemon is listening on %s", u.Path)
+	}
 	exec := newExecutor(wazero.Options{DefaultMemoryLimitBytes: mem, EngineWASI: cfg.WASI == "engine", HostModules: mods})
 	defer closeExecutor(exec, out)
 	var nopt network.Options

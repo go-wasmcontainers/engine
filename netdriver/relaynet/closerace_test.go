@@ -24,7 +24,9 @@ const (
 // (github.com/go-wasmcontainers/relay, pull request 45).
 //
 // The defect needs an unlucky order, so the test closes many connections while
-// the session's writer is shared.
+// the session's writer is shared. It met the defect in every run on two or
+// more cores; on one, a pass proves less. On an overloaded machine the
+// one-minute context can run out before the connections are done.
 func TestCloseWhileWritingKeepsTheSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
