@@ -386,7 +386,9 @@ wait on, so the browser's engine worker keeps its event loop.
   the next start. The contract is the relay's `docs/NETWORKDRIVER.md`. A
   host may also add and remove such a network at run time
   (`network.Manager.AddDriver` / `RemoveDriver`): the playground's
-  "Join class" does.
+  "Join class" does. No redirect from the relay is followed (the join code
+  and the session token go to the address given and nowhere else): give
+  `--relay` the relay's final address.
 - **Egress, reported not granted.** A class whose relay (v0.4.0+) has an
   egress allowlist lets its containers reach those hosts and nothing else;
   the relay is the only gateway and enforces it (resolve-and-pin, deny
