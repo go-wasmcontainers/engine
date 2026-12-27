@@ -16,6 +16,7 @@ require (
 	github.com/docker/go-units v0.5.0
 	github.com/go-wasmcontainers/relay v0.4.8
 	github.com/go-widgets/lineedit v0.1.1
+	github.com/gofrs/flock v0.13.1
 	github.com/klauspost/compress v1.21.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0

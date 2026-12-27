@@ -143,7 +143,11 @@ status 137; a `--rm` one is removed, as it would have been. Each container
 is a small sealed record (sha256-checked) naming content-addressed blobs for
 its logs and its layer (an OCI-style tar changeset), written blobs first, so
 an interrupted write leaves the previous state; a record or blob that fails
-its check is dropped and reported at start (`wctrd: repaired: …`).
+its check is dropped and reported at start (`wctrd: repaired: …`). Stopping
+`wctrd` (SIGTERM or SIGINT) can take about 20 s: up to 10 s for containers and
+clients, then up to 10 s for modules still compiling (it may then log an
+executor error; with `--relay`, closing the session comes on top). A second signal ends
+it at once, without the rest of the clean stop.
 
 **Restart policies** (`run --restart`, `HostConfig.RestartPolicy`), as
 Docker's: `always` restarts a container whenever it exits and starts it with
@@ -252,6 +256,18 @@ container, `256m`), `--run-timeout` (wall-clock limit per run, `10m`; `0` =
 none), `--storage-quota` (bytes a container may write, `256m`),
 `--max-containers` (`256`), `--insecure-registry host:port` (loopback
 registries are always plain HTTP).
+
+**One `wctrd` per data root.** `wctrd` locks its data root (the operating
+system's lock on `wctrd.lock`, dropped when the process dies, however it
+dies) before it reads or writes anything there. One started while another
+holds the lock waits up to 30 s for it to stop, so that it can replace a
+daemon still stopping, then refuses: `another wctrd uses data root …`. A
+root that cannot be locked (no write access, a filesystem without locks) is
+reported as `cannot lock data root …`, and so is any root on a platform
+without file locks (js, wasip1, plan9), where `wctrd` does not run. The file
+itself means nothing: leave it in place, as removing it under a running
+daemon would let a second one in. A program that embeds the `daemon` package
+gets no lock and has to see to it itself.
 
 API endpoints (shapes of the Docker Engine API v1.47, `/v1.24/`…`/v1.47/`
 prefixes accepted): `GET /_ping`, `GET /version`, `POST /images/create`
