@@ -452,10 +452,14 @@ wait on, so the browser's engine worker keeps its event loop.
 - When a guest ends by itself, all of its sockets together get **1 s** to
   send what they hold. With the native executor, so do the answers on their
   way through its published TCP ports, and the container is reported
-  running meanwhile. The browser executor gives the sockets the same second
-  but does not wait for it: the container is reported stopped, and detached
-  from its networks, while they may still be sending. A
-  container that is made to end (`stop`, `kill`, `restart`, `rm -f`, a run
+  running meanwhile; then it is detached from its networks. The browser
+  executor gives the sockets the same second but does not wait for it: the
+  container is reported stopped, and detached, while they may still be
+  sending. On a network inside the engine, detaching leaves what was already
+  sent to reach its peer. On a relay network, the relay then resets the
+  container's connections to the other members: what a peer has not received
+  by then is lost, with either executor, so there the second guarantees
+  nothing. A container that is made to end (`stop`, `kill`, `restart`, `rm -f`, a run
   timeout, daemon shutdown) waits for nothing, and ends such a wait already
   started. What has not left by then is lost. A UDP reply still inside a
   published port's proxy has no such wait and can be lost.

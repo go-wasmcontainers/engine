@@ -27,19 +27,23 @@ import (
 )
 
 const (
-	shortAttempts = 20
+	shortAttempts = 6
 	shortConns    = 400
 	shortWorkers  = 8
 )
 
-// TestShortConnectionsKeepTheSession: a guest's HTTP server answers many short
-// connections over a WebSocket relay, closing each as soon as it has written
-// its answer, while the answer may still be going out. That must not end the
-// engine's relay session on either side
-// (github.com/go-wasmcontainers/relay, pull request 45), and every connection
-// must be answered.
+// TestShortConnectionsKeepTheSession guards how a guest socket is closed: a
+// close waits for the data queued on it (engine pull request 115). Without
+// that wait, answers are lost. It does not tell relay versions apart, since
+// with the wait a connection is closed after its sender has finished:
+// TestCloseWhileWritingKeepsTheSession covers the relay's side.
 //
-// The defect needs an unlucky order, so one attempt often misses it: the test
+// A guest's HTTP server answers many short connections over a WebSocket
+// relay, closing each as soon as it has written its answer. That must not end
+// the engine's relay session on either side, and every connection must be
+// answered.
+//
+// The loss needs an unlucky order, so one attempt often misses it: the test
 // makes several, each on a new relay, sessions and guest.
 //
 // An answer is counted when it starts with a 200 status line.
@@ -53,40 +57,7 @@ func TestShortConnectionsKeepTheSession(t *testing.T) {
 
 func shortAttempt(t *testing.T, e *wazero.Executor, attempt int) {
 	ctx := context.Background()
-	k, err := auth.NewKeys()
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Rates far above the defaults: the test is about order, not about speed.
-	r, err := relay.New(relay.Config{Keys: k, Limits: relay.Limits{
-		BytesPerSecond: 1 << 30, BurstBytes: 1 << 30, FramesPerSecond: 1e6, BurstFrames: 1e6}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	class, err := r.CreateClass(relay.ClassSpec{Name: "net101", Template: v1.Template_TEMPLATE_NEUTRON_DEFAULT})
-	if err != nil {
-		t.Fatal(err)
-	}
-	admin, err := auth.RandomToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := server.New(server.Config{Relay: r, AdminToken: admin})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub := httptest.NewTLSServer(s.Public())
-	defer pub.Close()
-	alice, err := relaynet.Join(ctx, pub.URL, class.JoinCode, "alice", pub.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer alice.Close()
-	bob, err := relaynet.Join(ctx, pub.URL, class.JoinCode, "bob", pub.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer bob.Close()
+	alice, bob := joinPair(t)
 
 	img := rootfs.New()
 	img.MkdirAll("/bin", 0o755)
@@ -176,4 +147,46 @@ func shortAttempt(t *testing.T, e *wazero.Executor, attempt int) {
 		t.Errorf("attempt %d: %d of %d connections answered in %v; first failure: %s",
 			attempt, n, shortConns, elapsed, cmp.Or(first, "none: a session ended"))
 	}
+}
+
+// joinPair starts a relay and joins two engines to one class of it. They are
+// closed when the test ends.
+func joinPair(t *testing.T) (alice, bob *relaynet.Joined) {
+	t.Helper()
+	ctx := context.Background()
+	k, err := auth.NewKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rates far above the defaults: the tests are about order, not about speed.
+	r, err := relay.New(relay.Config{Keys: k, Limits: relay.Limits{
+		BytesPerSecond: 1 << 30, BurstBytes: 1 << 30, FramesPerSecond: 1e6, BurstFrames: 1e6}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	class, err := r.CreateClass(relay.ClassSpec{Name: "net101", Template: v1.Template_TEMPLATE_NEUTRON_DEFAULT})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := auth.RandomToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := server.New(server.Config{Relay: r, AdminToken: admin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := httptest.NewTLSServer(s.Public())
+	t.Cleanup(pub.Close)
+	alice, err = relaynet.Join(ctx, pub.URL, class.JoinCode, "alice", pub.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { alice.Close() })
+	bob, err = relaynet.Join(ctx, pub.URL, class.JoinCode, "bob", pub.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { bob.Close() })
+	return alice, bob
 }
