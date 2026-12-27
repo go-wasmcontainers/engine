@@ -262,6 +262,9 @@ system's lock on `wctrd.lock`, dropped when the process dies, however it
 dies) before it reads or writes anything there. One started while another
 holds the lock waits up to 30 s for it to stop, so that it can replace a
 daemon still stopping, then refuses: `another wctrd uses data root …`. A
+`wctrd` up to v0.53.3 takes no lock: a newer one refuses to start while the
+old one answers on the same socket, but does not see one listening on another
+socket, so stop it first. A
 root that cannot be locked (no write access, a filesystem without locks) is
 reported as `cannot lock data root …`, and so is any root on a platform
 without file locks (js, wasip1, plan9), where `wctrd` does not run. The file
@@ -457,9 +460,9 @@ wait on, so the browser's engine worker keeps its event loop.
   container is reported stopped, and detached, while they may still be
   sending. On a network inside the engine, detaching leaves what was already
   sent to reach its peer. On a relay network, the relay then resets the
-  container's connections to the other members: what a peer has not received
-  by then is lost, with either executor, so there the second guarantees
-  nothing. A container that is made to end (`stop`, `kill`, `restart`, `rm -f`, a run
+  container's connections, to the other members and to the outside: what the
+  other end has not received by then is lost, with either executor, so there
+  the second guarantees nothing. A container that is made to end (`stop`, `kill`, `restart`, `rm -f`, a run
   timeout, daemon shutdown) waits for nothing, and ends such a wait already
   started. What has not left by then is lost. A UDP reply still inside a
   published port's proxy has no such wait and can be lost.

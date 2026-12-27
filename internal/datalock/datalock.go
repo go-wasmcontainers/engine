@@ -53,7 +53,7 @@ func Acquire(ctx context.Context, root string, wait time.Duration, waiting func(
 		case <-ctx.Done():
 			return nil, fmt.Errorf("%w %s: %w", ErrInUse, root, context.Cause(ctx))
 		case <-expired:
-			return nil, fmt.Errorf("%w %s (still locked after %s)", ErrInUse, root, wait)
+			return nil, fmt.Errorf("%w %s (still locked after %s). Stop it, or use another --data-root", ErrInUse, root, wait)
 		case <-time.After(poll):
 		}
 	}
