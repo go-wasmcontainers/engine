@@ -105,3 +105,21 @@ func TestDrainIsForced(t *testing.T) {
 	close(forced)
 	back(t, done)
 }
+
+// A client accepted just before the listener closed is refused: a proxy that
+// drains, one that is closed and a full one all take no more.
+func TestTrackRefuses(t *testing.T) {
+	for name, p := range map[string]*tcpProxy{
+		"draining": {draining: true, lim: Limits{MaxConns: 1}},
+		"closed":   {closed: true, lim: Limits{MaxConns: 1}},
+		"full":     {},
+	} {
+		p.conns = map[net.Conn]struct{}{}
+		c, other := net.Pipe()
+		if p.track(c) || len(p.conns) != 0 {
+			t.Errorf("%s: client taken", name)
+		}
+		c.Close()
+		other.Close()
+	}
+}
