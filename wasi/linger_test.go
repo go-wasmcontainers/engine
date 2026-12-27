@@ -1,6 +1,7 @@
 package wasi
 
 import (
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -9,6 +10,63 @@ import (
 
 	"github.com/go-wasmcontainers/engine/netdriver"
 )
+
+// deadlineConn and deadlinePacket take a write deadline, or refuse it.
+type deadlineConn struct {
+	net.Conn
+	err error
+}
+
+func (c deadlineConn) SetWriteDeadline(time.Time) error { return c.err }
+func (c deadlineConn) Close() error                     { return nil }
+
+type deadlinePacket struct {
+	net.PacketConn
+	err error
+}
+
+func (c deadlinePacket) SetWriteDeadline(time.Time) error { return c.err }
+
+// Who is waited for, and by whom. This test is the first of the file so that
+// a wrong answer is reported before another test trips over it.
+func TestLingerWaits(t *testing.T) {
+	refused := errors.New("no deadline")
+	good, bad := deadlineConn{}, deadlineConn{err: refused}
+	for _, tc := range []struct {
+		name  string
+		c     net.Conn
+		pc    net.PacketConn
+		waits bool // linger itself blocks until the sender is done
+		owns  bool // the connection is lingering's to close
+	}{
+		{"connected datagram", good, deadlinePacket{}, true, false},
+		{"connected datagram, conn takes no deadline", bad, deadlinePacket{}, false, false},
+		{"datagram takes no deadline", nil, deadlinePacket{err: refused}, false, false},
+		{"datagram", nil, deadlinePacket{}, true, false},
+		{"stream", good, nil, false, true},
+		{"stream takes no deadline", bad, nil, false, false},
+	} {
+		n, _ := netdriver.NewLocal(netdriver.DefaultPrefix)
+		p := netProc(t, n, "linger-wait")
+		sent := make(chan struct{})
+		got := make(chan bool, 1)
+		go func() { got <- p.linger(tc.c, tc.pc, sent) }()
+		var owns, waited bool
+		select {
+		case owns = <-got:
+		case <-time.After(50 * time.Millisecond):
+			waited = true
+		}
+		close(sent)
+		if waited {
+			owns = <-got
+		}
+		if waited != tc.waits || owns != tc.owns {
+			t.Errorf("%s: waited %v, owns %v; want %v, %v", tc.name, waited, owns, tc.waits, tc.owns)
+		}
+		p.Close()
+	}
+}
 
 // pipedStream is a connected socket whose peer takes bytes only when the
 // test reads them, so that what a send queued is still queued at close.
