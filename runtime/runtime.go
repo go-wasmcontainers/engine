@@ -187,6 +187,8 @@ type Executor interface {
 	// background. A missing module wraps ErrNotFound, an invalid one
 	// ErrInvalid.
 	Start(ctx context.Context, spec Spec) (Process, error)
-	// Close releases the executor's resources.
+	// Close releases the executor's resources. It can wait for the modules
+	// still compiling; if ctx ends first it can return an error with the
+	// resources not released, and may then be called again.
 	Close(ctx context.Context) error
 }
