@@ -450,8 +450,11 @@ wait on, so the browser's engine worker keeps its event loop.
   kept for at most 10 s; a container keeps at most 128 such sockets, and one
   more is closed at once, losing what it still held.
 - When a guest ends by itself, all of its sockets together get **1 s** to
-  send what they hold, and so do the answers on their way through its
-  published TCP ports; the container is reported running meanwhile. A
+  send what they hold. With the native executor, so do the answers on their
+  way through its published TCP ports, and the container is reported
+  running meanwhile. The browser executor gives the sockets the same second
+  but does not wait for it: the container is reported stopped, and detached
+  from its networks, while they may still be sending. A
   container that is made to end (`stop`, `kill`, `restart`, `rm -f`, a run
   timeout, daemon shutdown) waits for nothing, and ends such a wait already
   started. What has not left by then is lost. A UDP reply still inside a

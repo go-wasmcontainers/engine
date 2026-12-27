@@ -1,7 +1,9 @@
 package relaynet_test
 
 import (
+	"cmp"
 	"context"
+	"fmt"
 	"io"
 	"net/http/httptest"
 	"net/netip"
@@ -28,24 +30,19 @@ const (
 	shortAttempts = 20
 	shortConns    = 400
 	shortWorkers  = 8
-	// One in ten: far over a server that loses almost everything. A correct
-	// build answered 391 to 400 on a Linux machine, and as few as 173 on the
-	// macOS CI runner.
-	shortFloor = shortConns / 10
 )
 
 // TestShortConnectionsKeepTheSession: a guest's HTTP server answers many short
 // connections over a WebSocket relay, closing each as soon as it has written
 // its answer, while the answer may still be going out. That must not end the
-// engine's relay session (github.com/go-wasmcontainers/relay, pull request 45).
+// engine's relay session on either side
+// (github.com/go-wasmcontainers/relay, pull request 45), and every connection
+// must be answered.
 //
 // The defect needs an unlucky order, so one attempt often misses it: the test
 // makes several, each on a new relay, sessions and guest.
 //
-// An answer is counted when it starts with a 200 status line. Whole answers are
-// not required, nor all of them: the engine still closes a socket without
-// sending what is queued (github.com/go-wasmcontainers/engine, pull request
-// 115), so some answers are cut short or lost with the session up.
+// An answer is counted when it starts with a 200 status line.
 func TestShortConnectionsKeepTheSession(t *testing.T) {
 	e := wazero.New(wazero.Options{EngineWASI: true, CompilationCache: testutil.CompilationCache()})
 	defer e.Close(context.Background())
@@ -116,47 +113,67 @@ func shortAttempt(t *testing.T, e *wazero.Executor, attempt int) {
 		t.Fatal(err)
 	}
 
-	served := alice.Driver.Session()
+	served, dialing := alice.Driver.Session(), bob.Driver.Session()
 	var (
-		next, answered, undialed atomic.Int32
-		wg                       sync.WaitGroup
+		next, answered atomic.Int32
+		wg             sync.WaitGroup
+		once           sync.Once
+		first          string // the first connection not answered
 	)
+	start := time.Now()
+	failed := func(stage string, err error) {
+		once.Do(func() {
+			first = fmt.Sprintf("%s failed %v into the attempt: %v", stage, time.Since(start).Round(time.Millisecond), err)
+		})
+	}
 	// Several at once: the session's writer is shared, so a DATA frame can
 	// wait for it while its stream is being closed.
 	for range shortWorkers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for next.Add(1) <= shortConns && served.Err() == nil {
+			for next.Add(1) <= shortConns && served.Err() == nil && dialing.Err() == nil {
 				// The relay itself gives a listener 10 s to answer a dial.
 				dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 				c, err := curl.Dial(dctx, "tcp", netip.AddrPortFrom(web.Addr(), 8080))
 				cancel()
 				if err != nil {
-					undialed.Add(1) // not answered either
+					failed("dial", err)
 					continue
 				}
 				c.SetDeadline(time.Now().Add(10 * time.Second))
-				if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: web\r\nConnection: close\r\n\r\n"); err == nil {
-					b, _ := io.ReadAll(c)
-					if strings.HasPrefix(string(b), "HTTP/1.1 200") {
-						answered.Add(1)
-					}
+				if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: web\r\nConnection: close\r\n\r\n"); err != nil {
+					failed("write", err)
+				} else if b, err := io.ReadAll(c); strings.HasPrefix(string(b), "HTTP/1.1 200") {
+					answered.Add(1)
+				} else {
+					failed("read", fmt.Errorf("no 200 status line in %q: %w", b, cmp.Or(err, io.ErrUnexpectedEOF)))
 				}
 				c.Close()
 			}
 		}()
 	}
 	wg.Wait()
-	select { // the session's own error may be a moment behind
-	case <-served.Done():
-	case <-time.After(100 * time.Millisecond):
+	elapsed := time.Since(start).Round(time.Millisecond)
+	settled := time.After(100 * time.Millisecond) // a session's own error may be a moment behind
+	for _, side := range []struct {
+		name string
+		done <-chan struct{}
+		err  func() error
+	}{{"server", served.Done(), served.Err}, {"client", dialing.Done(), dialing.Err}} {
+		select {
+		case <-side.done:
+		case <-settled:
+			settled = time.After(0)
+		}
+		if err := side.err(); err != nil {
+			t.Errorf("attempt %d: after %d answered connections and %v the %s's session ended: %v",
+				attempt, answered.Load(), elapsed, side.name, err)
+		}
 	}
-	if err := served.Err(); err != nil {
-		t.Fatalf("attempt %d: after %d answered connections the server's session ended: %v", attempt, answered.Load(), err)
-	}
-	t.Logf("attempt %d: %d connections, %d answered, %d not dialed", attempt, shortConns, answered.Load(), undialed.Load())
-	if n := answered.Load(); n < shortFloor {
-		t.Fatalf("attempt %d: %d of %d connections answered, want at least %d", attempt, n, shortConns, shortFloor)
+	t.Logf("attempt %d: %d connections, %d answered in %v", attempt, shortConns, answered.Load(), elapsed)
+	if n := answered.Load(); n != shortConns {
+		t.Errorf("attempt %d: %d of %d connections answered in %v; first failure: %s",
+			attempt, n, shortConns, elapsed, cmp.Or(first, "none: a session ended"))
 	}
 }
