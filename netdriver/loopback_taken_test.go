@@ -1,7 +1,9 @@
 package netdriver
 
 import (
+	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"syscall"
 	"testing"
@@ -17,10 +19,12 @@ func TestLoopbackPortTaken(t *testing.T) {
 	if _, err := m.lo.ListenPacket(ctx, "udp", 9000); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Listen(ctx, "tcp", 9000); !errors.Is(err, syscall.EADDRINUSE) {
+	// errLoopbackTaken: refused at the first pass, not by the network's own
+	// port on a second one.
+	if _, err := m.Listen(ctx, "tcp", 9000); !errors.Is(err, errLoopbackTaken) || !errors.Is(err, syscall.EADDRINUSE) {
 		t.Errorf("tcp: %v", err)
 	}
-	if _, err := m.ListenPacket(ctx, "udp", 9000); !errors.Is(err, syscall.EADDRINUSE) {
+	if _, err := m.ListenPacket(ctx, "udp", 9000); !errors.Is(err, errLoopbackTaken) {
 		t.Errorf("udp: %v", err)
 	}
 	// Refused whole: the network's side of the port is free again.
@@ -103,4 +107,62 @@ func TestNetworkOverTheLoopbackRange(t *testing.T) {
 	}
 	c.Close()
 	l.Close()
+}
+
+// noListen fails to listen. The closed socket it returns with the error lets a
+// caller that ignores the error go on, so the test sees what it answered.
+type noListen struct{ Endpoint }
+
+var errNoListen = errors.New("cannot listen")
+
+func (n noListen) Listen(ctx context.Context, network string, port uint16) (net.Listener, error) {
+	l, err := n.Endpoint.Listen(ctx, network, 0)
+	if err != nil {
+		return nil, err
+	}
+	l.Close()
+	return l, errNoListen
+}
+
+func (n noListen) ListenPacket(ctx context.Context, network string, port uint16) (net.PacketConn, error) {
+	p, err := n.Endpoint.ListenPacket(ctx, network, 0)
+	if err != nil {
+		return nil, err
+	}
+	p.Close()
+	return p, errNoListen
+}
+
+// A network that cannot listen fails the whole call, and the ports already
+// opened on the other networks are freed.
+func TestListenFailsWhole(t *testing.T) {
+	m, relay, _ := onNetworks(t, "class")
+	n, err := NewLocal(netip.MustParsePrefix("10.66.0.0/24"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Close() })
+	bad, err := n.Attach(ctx, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Add(ctx, "bad", noListen{bad}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Listen(ctx, "tcp", 9000); !errors.Is(err, errNoListen) {
+		t.Errorf("tcp: %v", err)
+	}
+	if _, err := m.ListenPacket(ctx, "udp", 9000); !errors.Is(err, errNoListen) {
+		t.Errorf("udp: %v", err)
+	}
+	l, err := relay.Endpoint.Listen(ctx, "tcp", 9000)
+	if err != nil {
+		t.Fatalf("tcp port still held: %v", err)
+	}
+	l.Close()
+	p, err := relay.Endpoint.ListenPacket(ctx, "udp", 9000)
+	if err != nil {
+		t.Fatalf("udp port still held: %v", err)
+	}
+	p.Close()
 }
