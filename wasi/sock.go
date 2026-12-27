@@ -260,9 +260,11 @@ func (p *Proc) Abort() { p.abortOnce.Do(func() { close(p.abort) }) }
 // None of this depends on the socket honouring a deadline.
 func (p *Proc) within(sent <-chan struct{}) <-chan struct{} {
 	out := make(chan struct{})
+	// Read by the caller: the goroutine may first run long after the call.
+	timeout := lingerTimeout
 	go func() {
 		defer close(out)
-		limit := time.NewTimer(lingerTimeout)
+		limit := time.NewTimer(timeout)
 		defer limit.Stop()
 		ending := p.ending
 		var drained <-chan time.Time
