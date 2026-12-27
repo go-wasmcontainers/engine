@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"sync"
 	"syscall"
 	"time"
 
@@ -159,8 +160,8 @@ func listenUnix(path string) (net.Listener, error) {
 		return nil, err
 	}
 	ul := l.(*net.UnixListener)
-	// The listener's path changes with the rename; the caller removes the
-	// final path itself.
+	// The listener's path changes with the rename; socketListener removes the
+	// final one.
 	ul.SetUnlinkOnClose(false)
 	if err := os.Chmod(staged, 0o600); err != nil {
 		l.Close()
@@ -170,7 +171,22 @@ func listenUnix(path string) (net.Listener, error) {
 		l.Close()
 		return nil, err
 	}
-	return l, nil
+	return &socketListener{Listener: l, path: path}, nil
+}
+
+// socketListener removes its socket file when it closes, and then never again:
+// the file goes while the socket still listens, so nobody can have taken the
+// path. Once closed, a new daemon may find the socket unanswered and put its
+// own there, while this one is still waiting for its clients.
+type socketListener struct {
+	net.Listener
+	path   string
+	remove sync.Once
+}
+
+func (l *socketListener) Close() error {
+	l.remove.Do(func() { os.Remove(l.path) })
+	return l.Listener.Close()
 }
 
 func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) error {
@@ -243,7 +259,9 @@ func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) 
 	if err != nil {
 		return err
 	}
-	defer os.Remove(u.Path)
+	// The server closes l too, but perhaps after Shutdown has returned if it
+	// had hardly started.
+	defer l.Close()
 	srv := &http.Server{
 		Handler:           server.New(d, server.Info{Version: version, GitCommit: commit}),
 		ReadHeaderTimeout: 10 * time.Second,
