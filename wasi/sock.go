@@ -131,6 +131,7 @@ type sock struct {
 	aErr     error
 	dgrams   []dgram
 	dq       []dgram // datagrams to send
+	sending  bool    // one taken from dq is being written
 	closed   bool
 	sent     chan struct{} // closed when the sending goroutine has returned
 }
@@ -185,6 +186,8 @@ func (p *Proc) Close() {
 	}
 	p.closed = true
 	p.childMu.Unlock()
+	p.endBy = time.Now().Add(DrainTimeout)
+	close(p.ending)
 	p.host.closeAll()
 	p.cfg.Group.unregister(p)
 	n := p.net
@@ -219,7 +222,7 @@ func (p *Proc) closeSock(s *sock) {
 	s.accepted = nil
 	n.changed()
 	l, c, pc, sent := s.listener, s.conn, s.pc, s.sent
-	queued := len(s.dq) > 0 || len(s.wbuf) > 0 && s.wErr == nil
+	queued := len(s.dq) > 0 || s.sending || len(s.wbuf) > 0 && s.wErr == nil
 	n.mu.Unlock()
 	if l != nil {
 		l.Close()
@@ -235,17 +238,59 @@ func (p *Proc) closeSock(s *sock) {
 	}
 }
 
-// lingerTimeout bounds how long a closed socket is kept to send what the
-// guest had queued on it.
+// lingerTimeout bounds how long a socket a running guest closed is kept to
+// send what was queued on it.
 var lingerTimeout = 10 * time.Second
 
-// linger lets a closed socket's sender finish, for at most lingerTimeout:
+// DrainTimeout bounds how long a process that ended by itself takes to send
+// what its sockets still hold: one deadline for all of them. A process that
+// is made to end (Abort) takes none.
+var DrainTimeout = time.Second
+
+// maxLingering is the closed stream sockets one container may have still
+// sending; one more is closed at once.
+const maxLingering = 128
+
+// Abort says the process is being made to end: nothing is waited for any
+// more, including a wait already started. It may be called at any time.
+func (p *Proc) Abort() { p.abortOnce.Do(func() { close(p.abort) }) }
+
+// within is sent, closed early once waiting for it has to stop: after
+// lingerTimeout, at the process's own deadline once it ends, or on Abort.
+// None of this depends on the socket honouring a deadline.
+func (p *Proc) within(sent <-chan struct{}) <-chan struct{} {
+	out := make(chan struct{})
+	go func() {
+		defer close(out)
+		limit := time.NewTimer(lingerTimeout)
+		defer limit.Stop()
+		ending := p.ending
+		var drained <-chan time.Time
+		for {
+			select {
+			case <-sent:
+			case <-p.abort:
+			case <-limit.C:
+			case <-drained:
+			case <-ending:
+				ending = nil
+				drained = time.After(time.Until(p.endBy))
+				continue
+			}
+			return
+		}
+	}()
+	return out
+}
+
+// linger lets a closed socket's sender finish, for as long as within allows:
 // close(2) does not discard what send(2) accepted. It reports whether the
 // stream connection c is now its own to close.
 //
 // A datagram socket is waited for instead, so that its port is free again
 // when close returns. A socket that takes no deadline is not waited for.
 func (p *Proc) linger(c net.Conn, pc net.PacketConn, sent <-chan struct{}) bool {
+	sent = p.within(sent)
 	deadline := time.Now().Add(lingerTimeout)
 	if pc != nil {
 		if c != nil && c.SetWriteDeadline(deadline) != nil {
@@ -259,9 +304,15 @@ func (p *Proc) linger(c net.Conn, pc net.PacketConn, sent <-chan struct{}) bool 
 	if c.SetWriteDeadline(deadline) != nil {
 		return false
 	}
+	lingering := &p.cfg.Group.lingering
+	if lingering.Add(1) > maxLingering {
+		lingering.Add(-1)
+		return false
+	}
 	p.sends.Add(1)
 	go func() {
 		defer p.sends.Done()
+		defer lingering.Add(-1)
 		<-sent
 		c.Close()
 	}()
@@ -796,6 +847,7 @@ func (p *Proc) packetSender(s *sock, pc net.PacketConn, conn net.Conn) {
 		}
 		d := s.dq[0]
 		s.dq = s.dq[1:]
+		s.sending = true // still queued, as far as close is concerned
 		n.changed()
 		n.mu.Unlock()
 		if err := sendDatagram(s, pc, conn, d); err != nil {
@@ -804,6 +856,9 @@ func (p *Proc) packetSender(s *sock, pc net.PacketConn, conn net.Conn) {
 			n.changed()
 			n.mu.Unlock()
 		}
+		n.mu.Lock()
+		s.sending = false
+		n.mu.Unlock()
 	}
 }
 

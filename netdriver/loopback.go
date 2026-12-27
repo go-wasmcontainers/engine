@@ -8,7 +8,8 @@ import (
 
 // A container's loopback is its own, whatever networks it is on: Multi
 // answers it itself, so no network driver (a relay least of all) is ever
-// handed a loopback address.
+// handed a loopback address. With no network at all there is none: every
+// call answers ENETDOWN.
 //
 // A container with a network inside the engine uses that network, whose
 // endpoint maps loopback to its own address. One with none (only relay
@@ -31,6 +32,9 @@ func newLoopback() Endpoint {
 // somewhere else.
 func (m *Multi) self(eps []NamedEndpoint, a netip.Addr) Endpoint {
 	a = a.Unmap()
+	if loopPrefix.Contains(a) && route(eps, a) != nil {
+		return nil // an attached network that holds the range keeps it
+	}
 	if loopPrefix.Contains(a) {
 		return m.lo
 	}

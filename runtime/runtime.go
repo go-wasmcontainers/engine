@@ -70,6 +70,10 @@ type Result struct {
 	Killed bool
 	// Error describes an abnormal end (a trap), empty on a normal exit.
 	Error string
+	// DrainUntil, set when the process ended by itself, is when what it had
+	// written stops being waited for (wasi.DrainTimeout after it ended):
+	// whoever still carries those bytes shares that deadline.
+	DrainUntil time.Time
 }
 
 // ExitStatus is how a parent process sees this end: killed or timed out

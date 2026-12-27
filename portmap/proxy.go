@@ -214,6 +214,42 @@ func (s *Set) Close() error {
 	return nil
 }
 
+// Drain is Close for a container that ended by itself: the host's listeners
+// go at once, then what the container had written is waited for, until it
+// has been copied to every client, until passes or forced is closed. A UDP
+// binding has no end of stream to wait for.
+func (s *Set) Drain(until time.Time, forced <-chan struct{}) error {
+	s.mu.Lock()
+	var tcp []*tcpProxy
+	for _, c := range s.closers {
+		if t, ok := c.(*tcpProxy); ok {
+			tcp = append(tcp, t)
+		}
+	}
+	s.mu.Unlock()
+	for _, t := range tcp {
+		t.mu.Lock()
+		t.draining = true // no new client, and no Add after the Wait below
+		t.mu.Unlock()
+		t.ln.Close()
+	}
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		for _, t := range tcp {
+			t.pending.Wait() // Close, below, ends what is left
+		}
+	}()
+	limit := time.NewTimer(time.Until(until))
+	defer limit.Stop()
+	select {
+	case <-sent:
+	case <-forced:
+	case <-limit.C:
+	}
+	return s.Close()
+}
+
 // tcpProxy accepts on the host and copies each connection to the
 // container.
 type tcpProxy struct {
@@ -227,6 +263,9 @@ type tcpProxy struct {
 	ups    map[net.Conn]struct{} // their connections to the container
 	closed bool
 	wg     sync.WaitGroup
+	// pending counts the clients still owed bytes from the container.
+	pending  sync.WaitGroup
+	draining bool
 }
 
 func (t *tcpProxy) serve() {
@@ -248,7 +287,9 @@ func (t *tcpProxy) serve() {
 		go func() {
 			defer t.wg.Done()
 			defer t.untrack(c)
-			t.proxy(c)
+			sent := sync.OnceFunc(t.pending.Done)
+			defer sent()
+			t.proxy(c, sent)
 		}()
 	}
 }
@@ -256,9 +297,10 @@ func (t *tcpProxy) serve() {
 func (t *tcpProxy) track(c net.Conn) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed || len(t.conns) >= t.lim.MaxConns {
+	if t.closed || t.draining || len(t.conns) >= t.lim.MaxConns {
 		return false
 	}
+	t.pending.Add(1)
 	t.conns[c] = struct{}{}
 	return true
 }
@@ -289,7 +331,9 @@ func (t *tcpProxy) untrackUp(c net.Conn) {
 	c.Close()
 }
 
-func (t *tcpProxy) proxy(c net.Conn) {
+// proxy copies between c and the container; sent is called once the
+// container's side has been copied to c.
+func (t *tcpProxy) proxy(c net.Conn, sent func()) {
 	ctx, cancel := context.WithTimeout(context.Background(), t.lim.DialTimeout)
 	up, err := t.dial(ctx, "tcp", t.target)
 	cancel()
@@ -303,7 +347,7 @@ func (t *tcpProxy) proxy(c net.Conn) {
 	defer t.untrackUp(up)
 	done := make(chan struct{}, 2)
 	go func() { pipe(up, c); done <- struct{}{} }()
-	go func() { pipe(c, up); done <- struct{}{} }()
+	go func() { pipe(c, up); sent(); done <- struct{}{} }()
 	<-done
 	<-done
 }

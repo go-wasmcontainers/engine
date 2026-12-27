@@ -322,6 +322,11 @@ type Proc struct {
 	closed    bool
 	// sends counts the closed sockets still sending what was queued on them.
 	sends sync.WaitGroup
+	// ending is closed by Close, after endBy is set; abort by Abort.
+	ending    chan struct{}
+	endBy     time.Time
+	abort     chan struct{}
+	abortOnce sync.Once
 	// stdin is cfg.Stdin, wrapped (nil: an empty stdin).
 	stdin *Stdin
 }
@@ -352,6 +357,7 @@ func New(cfg Config) *Proc {
 	}
 	p := &Proc{cfg: cfg, stdin: stdin, fds: map[uint32]*fdEntry{}, next: 4, start: time.Now(), host: newHostState(cfg.Modules)}
 	p.netInit()
+	p.ending, p.abort = make(chan struct{}), make(chan struct{})
 	p.childWake = make(chan struct{})
 	if cfg.FDs != nil {
 		p.fds, p.next = cfg.FDs.fds, cfg.FDs.next

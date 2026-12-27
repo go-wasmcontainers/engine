@@ -64,12 +64,14 @@ func (s *spawner) Spawn(parent *wasi.Proc, ss wasi.SpawnSpec) (*wasi.Child, uint
 	cfg := wazero.NewModuleConfig().WithName("").WithSysWalltime().WithSysNanotime().WithSysNanosleep()
 	go func() {
 		defer cancel()
+		defer context.AfterFunc(ctx, proc.Abort)()
 		mod, err := s.r.InstantiateModule(withProc(ctx, proc), compiled, cfg)
 		if mod != nil {
 			mod.Close(context.Background())
 		}
+		killed := ctx.Err() != nil
 		proc.Close()
-		res := result(err, ctx.Err() != nil, false)
+		res := result(err, killed, false)
 		child.Exit(res.ExitStatus(), parent)
 	}()
 	return child, 0

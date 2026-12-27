@@ -83,14 +83,15 @@ func (p *process) Exec(ctx context.Context, es runtime.ExecSpec) (runtime.Proces
 		defer close(q.done)
 		defer stop()
 		defer cancel()
+		defer context.AfterFunc(runCtx, proc.Abort)()
 		mod, err := base.r.InstantiateModule(runCtx, compiled, cfg)
 		if mod != nil {
 			mod.Close(context.Background())
 		}
-		proc.Close()
 		q.mu.Lock()
 		killed := q.killed || base.ctx.Err() != nil
 		q.mu.Unlock()
+		proc.Close()
 		q.res = result(err, killed, false)
 	}()
 	return q, proc.Pid(), nil

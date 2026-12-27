@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -381,18 +382,31 @@ func (e *Executor) Start(ctx context.Context, spec runtime.Spec) (runtime.Proces
 		defer close(p.done)
 		defer stop()
 		defer cancel()
+		if proc != nil {
+			// Kill and the timeout wait for no peer.
+			defer context.AfterFunc(runCtx, proc.Abort)()
+		}
 		mod, err := r.InstantiateModule(runCtx, compiled, cfg)
 		if mod != nil {
 			mod.Close(context.Background())
 		}
-		if proc != nil {
-			proc.Close() // its descriptors, sockets, host modules
-			group.Kill() // a container ends with its first process
-		}
+		// How it ended is what had happened when the guest stopped: a kill
+		// that lands while it drains does not rewrite its exit status.
 		p.mu.Lock()
 		killed := p.killed
 		p.mu.Unlock()
-		p.res = result(err, killed, timedOut())
+		expired := timedOut()
+		var until time.Time
+		if !killed && !expired {
+			until = time.Now().Add(wasi.DrainTimeout)
+		}
+		if proc != nil {
+			group.Kill() // a container ends with its first process
+			proc.Close() // its descriptors, sockets, host modules
+		}
+		res := result(err, killed, expired)
+		res.DrainUntil = until
+		p.res = res
 	}()
 	return p, nil
 }

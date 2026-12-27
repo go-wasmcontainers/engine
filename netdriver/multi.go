@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -317,8 +318,41 @@ func portOf(a net.Addr) uint16 {
 	return 0
 }
 
+// errLoopbackTaken: the port is taken on the container's own loopback.
+var errLoopbackTaken = fmt.Errorf("on the loopback: %w", syscall.EADDRINUSE)
+
+// bothSides opens a socket on every network and the loopback. A picked port
+// that the loopback already holds is kept aside while another is picked, so
+// the next pick differs; a port asked for by number is refused.
+func bothSides[S io.Closer](port uint16, open func() (S, error)) (S, error) {
+	var held []S
+	defer func() {
+		for _, s := range held {
+			s.Close()
+		}
+	}()
+	for {
+		s, err := open()
+		if !errors.Is(err, errLoopbackTaken) {
+			return s, err
+		}
+		if port != 0 || len(held) >= MaxSockets {
+			s.Close()
+			var none S
+			return none, err
+		}
+		held = append(held, s)
+	}
+}
+
 // Listen implements Endpoint.
 func (m *Multi) Listen(ctx context.Context, network string, port uint16) (net.Listener, error) {
+	return bothSides(port, func() (net.Listener, error) { return m.listen(ctx, network, port) })
+}
+
+// listen opens one multiListener. With errLoopbackTaken the listener is
+// returned too, unregistered, for the caller to close.
+func (m *Multi) listen(ctx context.Context, network string, port uint16) (net.Listener, error) {
 	m.op.Lock()
 	defer m.op.Unlock()
 	eps := m.Endpoints()
@@ -342,7 +376,11 @@ func (m *Multi) Listen(ctx context.Context, network string, port uint16) (net.Li
 	}
 	// Open for the container itself too, as on any network added: a
 	// network where the port is taken is skipped.
-	if sub, err := m.lo.Listen(ctx, network, port); err == nil {
+	sub, err := m.lo.Listen(ctx, network, port)
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return l, errLoopbackTaken
+	}
+	if err == nil {
 		l.start(m.lo, sub)
 	}
 	l.port = port
@@ -437,6 +475,11 @@ func (l *multiListener) Addr() net.Addr { return l.addr }
 
 // ListenPacket implements Endpoint.
 func (m *Multi) ListenPacket(ctx context.Context, network string, port uint16) (net.PacketConn, error) {
+	return bothSides(port, func() (net.PacketConn, error) { return m.listenPacket(ctx, network, port) })
+}
+
+// listenPacket is listen for datagrams.
+func (m *Multi) listenPacket(ctx context.Context, network string, port uint16) (net.PacketConn, error) {
 	if network != "udp" {
 		return nil, syscall.EPROTOTYPE
 	}
@@ -461,7 +504,11 @@ func (m *Multi) ListenPacket(ctx context.Context, network string, port uint16) (
 		}
 		p.start(e.Endpoint, sub)
 	}
-	if sub, err := m.lo.ListenPacket(ctx, network, port); err == nil {
+	sub, err := m.lo.ListenPacket(ctx, network, port)
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return p, errLoopbackTaken
+	}
+	if err == nil {
 		p.start(m.lo, sub)
 	}
 	p.port = port
