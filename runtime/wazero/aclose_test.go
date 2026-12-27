@@ -15,7 +15,9 @@ func TestCloseIdle(t *testing.T) {
 	e := New(Options{})
 	h, s := startHeld(t, e, "hello")
 	close(h.release)
-	recv(t, s)
+	if err := recv(t, s); err != nil {
+		t.Fatalf("Start = %v", err)
+	}
 	if err := e.Close(done); err != nil {
 		t.Fatalf("Close = %v", err)
 	}

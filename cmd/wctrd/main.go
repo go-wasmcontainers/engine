@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"sync"
 	"syscall"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	"github.com/go-wasmcontainers/engine/netdriver"
 	"github.com/go-wasmcontainers/engine/network"
 	"github.com/go-wasmcontainers/engine/portmap"
+	"github.com/go-wasmcontainers/engine/runtime"
 	"github.com/go-wasmcontainers/engine/runtime/wazero"
 	"github.com/go-wasmcontainers/engine/state"
 	"github.com/go-wasmcontainers/engine/wasi"
@@ -101,6 +103,9 @@ func rootCmd(ready chan<- string) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+			// Only the first signal asks for a clean stop: the next one ends
+			// the process, whatever it is still waiting for.
+			context.AfterFunc(ctx, stop)
 			return serve(ctx, cfg, cmd.OutOrStdout(), ready)
 		},
 	}
@@ -159,8 +164,8 @@ func listenUnix(path string) (net.Listener, error) {
 		return nil, err
 	}
 	ul := l.(*net.UnixListener)
-	// The listener's path changes with the rename; the caller removes the
-	// final path itself.
+	// The listener's path changes with the rename; socketListener removes the
+	// final one.
 	ul.SetUnlinkOnClose(false)
 	if err := os.Chmod(staged, 0o600); err != nil {
 		l.Close()
@@ -170,7 +175,35 @@ func listenUnix(path string) (net.Listener, error) {
 		l.Close()
 		return nil, err
 	}
-	return l, nil
+	return &socketListener{Listener: l, path: path}, nil
+}
+
+// socketListener removes its socket file when it closes, and then never again:
+// the file goes while the socket still listens, so nobody can have taken the
+// path. Once closed, a new daemon may find the socket unanswered and put its
+// own there, while this one is still waiting for its clients.
+type socketListener struct {
+	net.Listener
+	path   string
+	remove sync.Once
+}
+
+func (l *socketListener) Close() error {
+	l.remove.Do(func() { os.Remove(l.path) })
+	return l.Listener.Close()
+}
+
+// newExecutor makes the daemon's executor; a test replaces it.
+var newExecutor = func(o wazero.Options) runtime.Executor { return wazero.New(o) }
+
+// closeExecutor closes e, waiting ten seconds at most: Close waits for the
+// modules still compiling, which nothing can interrupt.
+func closeExecutor(e runtime.Executor, out io.Writer) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := e.Close(ctx); err != nil {
+		fmt.Fprintln(out, "wctrd:", err)
+	}
 }
 
 func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) error {
@@ -199,8 +232,8 @@ func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) 
 		// --audio gets Unsupported rather than a link error.
 		mods = append(mods, audio.New(nil))
 	}
-	exec := wazero.New(wazero.Options{DefaultMemoryLimitBytes: mem, EngineWASI: cfg.WASI == "engine", HostModules: mods})
-	defer exec.Close(context.Background())
+	exec := newExecutor(wazero.Options{DefaultMemoryLimitBytes: mem, EngineWASI: cfg.WASI == "engine", HostModules: mods})
+	defer closeExecutor(exec, out)
 	var nopt network.Options
 	if cfg.Relay != "" {
 		if cfg.WASI != "engine" {
@@ -243,7 +276,9 @@ func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) 
 	if err != nil {
 		return err
 	}
-	defer os.Remove(u.Path)
+	// The server closes l too, but perhaps after Shutdown has returned if it
+	// had hardly started.
+	defer l.Close()
 	srv := &http.Server{
 		Handler:           server.New(d, server.Info{Version: version, GitCommit: commit}),
 		ReadHeaderTimeout: 10 * time.Second,

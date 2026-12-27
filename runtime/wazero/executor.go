@@ -65,8 +65,9 @@ type Executor struct {
 	tick     uint64
 	closed   bool
 	// inflight counts the CompileModule calls running outside mu. wazero
-	// panics if its cache is closed under one, so Close waits for them on
-	// drained, which the last one closes.
+	// panics if the cache or the runtime (interpreter included) is closed
+	// under one, so Close waits for them on drained, which the last one
+	// closes.
 	inflight int
 	drained  chan struct{}
 }
