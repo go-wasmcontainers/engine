@@ -28,9 +28,10 @@ const (
 	shortAttempts = 20
 	shortConns    = 400
 	shortWorkers  = 8
-	// Far under what a correct build answers, far over a server that loses
-	// almost everything.
-	shortFloor = shortConns / 2
+	// One in ten: far over a server that loses almost everything. A correct
+	// build answered 391 to 400 on a Linux machine, and as few as 173 on the
+	// macOS CI runner.
+	shortFloor = shortConns / 10
 )
 
 // TestShortConnectionsKeepTheSession: a guest's HTTP server answers many short
@@ -117,8 +118,8 @@ func shortAttempt(t *testing.T, e *wazero.Executor, attempt int) {
 
 	served := alice.Driver.Session()
 	var (
-		next, answered atomic.Int32
-		wg             sync.WaitGroup
+		next, answered, undialed atomic.Int32
+		wg                       sync.WaitGroup
 	)
 	// Several at once: the session's writer is shared, so a DATA frame can
 	// wait for it while its stream is being closed.
@@ -132,7 +133,8 @@ func shortAttempt(t *testing.T, e *wazero.Executor, attempt int) {
 				c, err := curl.Dial(dctx, "tcp", netip.AddrPortFrom(web.Addr(), 8080))
 				cancel()
 				if err != nil {
-					continue // not answered: counted against the floor
+					undialed.Add(1) // not answered either
+					continue
 				}
 				c.SetDeadline(time.Now().Add(10 * time.Second))
 				if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: web\r\nConnection: close\r\n\r\n"); err == nil {
@@ -153,7 +155,7 @@ func shortAttempt(t *testing.T, e *wazero.Executor, attempt int) {
 	if err := served.Err(); err != nil {
 		t.Fatalf("attempt %d: after %d answered connections the server's session ended: %v", attempt, answered.Load(), err)
 	}
-	t.Logf("attempt %d: %d connections, %d answered", attempt, shortConns, answered.Load())
+	t.Logf("attempt %d: %d connections, %d answered, %d not dialed", attempt, shortConns, answered.Load(), undialed.Load())
 	if n := answered.Load(); n < shortFloor {
 		t.Fatalf("attempt %d: %d of %d connections answered, want at least %d", attempt, n, shortConns, shortFloor)
 	}
