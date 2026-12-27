@@ -2,6 +2,7 @@ package relaynet
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -14,6 +15,29 @@ import (
 	v1 "github.com/go-wasmcontainers/relay/gen/relayv1"
 	"github.com/go-wasmcontainers/relay/relay"
 )
+
+type failing struct{ err error }
+
+func (f failing) RoundTrip(*http.Request) (*http.Response, error) { return nil, f.err }
+
+// TestTransportFailureIsReported: a request that got no answer is reported as
+// the transport's own failure.
+func TestTransportFailureIsReported(t *testing.T) {
+	want := errors.New("no route to the relay")
+	req, err := http.NewRequest(http.MethodPost, "http://relay.invalid/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			t.Errorf("a failed request panicked: %v", p)
+		}
+	}()
+	resp, err := noRedirect{failing{want}}.RoundTrip(req)
+	if resp != nil || !errors.Is(err, want) {
+		t.Errorf("got %v, %v", resp, err)
+	}
+}
 
 // TestRefreshRefusesRedirects: a 307 or 308 to RefreshSession would re-send
 // the session token to wherever Location points. The refresher runs in a
