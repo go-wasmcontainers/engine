@@ -31,6 +31,7 @@ import (
 	"github.com/go-wasmcontainers/engine/netdriver"
 	"github.com/go-wasmcontainers/engine/network"
 	"github.com/go-wasmcontainers/engine/portmap"
+	"github.com/go-wasmcontainers/engine/runtime"
 	"github.com/go-wasmcontainers/engine/runtime/wazero"
 	"github.com/go-wasmcontainers/engine/state"
 	"github.com/go-wasmcontainers/engine/wasi"
@@ -102,6 +103,9 @@ func rootCmd(ready chan<- string) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+			// Only the first signal asks for a clean stop: the next one ends
+			// the process, whatever it is still waiting for.
+			context.AfterFunc(ctx, stop)
 			return serve(ctx, cfg, cmd.OutOrStdout(), ready)
 		},
 	}
@@ -189,6 +193,19 @@ func (l *socketListener) Close() error {
 	return l.Listener.Close()
 }
 
+// newExecutor makes the daemon's executor; a test replaces it.
+var newExecutor = func(o wazero.Options) runtime.Executor { return wazero.New(o) }
+
+// closeExecutor closes e, waiting ten seconds at most: Close waits for the
+// modules still compiling, which nothing can interrupt.
+func closeExecutor(e runtime.Executor, out io.Writer) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := e.Close(ctx); err != nil {
+		fmt.Fprintln(out, "wctrd:", err)
+	}
+}
+
 func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) error {
 	u, err := url.Parse(cfg.Host)
 	if err != nil || u.Scheme != "unix" || u.Path == "" {
@@ -215,8 +232,8 @@ func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) 
 		// --audio gets Unsupported rather than a link error.
 		mods = append(mods, audio.New(nil))
 	}
-	exec := wazero.New(wazero.Options{DefaultMemoryLimitBytes: mem, EngineWASI: cfg.WASI == "engine", HostModules: mods})
-	defer exec.Close(context.Background())
+	exec := newExecutor(wazero.Options{DefaultMemoryLimitBytes: mem, EngineWASI: cfg.WASI == "engine", HostModules: mods})
+	defer closeExecutor(exec, out)
 	var nopt network.Options
 	if cfg.Relay != "" {
 		if cfg.WASI != "engine" {
