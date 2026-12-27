@@ -166,3 +166,15 @@ func TestListenFailsWhole(t *testing.T) {
 	}
 	p.Close()
 }
+
+// A container on no network listens nowhere, its loopback included.
+func TestListenWithNoNetwork(t *testing.T) {
+	m := NewMulti()
+	t.Cleanup(func() { m.Detach() })
+	if _, err := m.Listen(ctx, "tcp", 9000); !errors.Is(err, syscall.ENETDOWN) {
+		t.Errorf("tcp: %v", err)
+	}
+	if _, err := m.ListenPacket(ctx, "udp", 9000); !errors.Is(err, syscall.ENETDOWN) {
+		t.Errorf("udp: %v", err)
+	}
+}
