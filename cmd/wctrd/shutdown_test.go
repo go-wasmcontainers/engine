@@ -84,7 +84,12 @@ func TestSecondSignalEnds(t *testing.T) {
 		t.Skip("no SIGTERM to send")
 	}
 	sock := filepath.Join(shortDir(t), "d.sock")
-	cmd := exec.Command(os.Args[0], "-test.run=^TestSecondSignalEnds$")
+	// Not os.Args[0]: other tests replace os.Args.
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(self, "-test.run=^TestSecondSignalEnds$")
 	cmd.Env = append(os.Environ(), "WCTRD_TEST_SOCKET="+sock)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
