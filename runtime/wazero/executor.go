@@ -64,6 +64,11 @@ type Executor struct {
 	compiled map[cacheKey]*cacheEntry
 	tick     uint64
 	closed   bool
+	// inflight counts the CompileModule calls running outside mu. wazero
+	// panics if its cache is closed under one, so Close waits for them on
+	// drained, which the last one closes.
+	inflight int
+	drained  chan struct{}
 }
 
 type cacheKey struct {
@@ -164,7 +169,9 @@ func (e *Executor) compile(ctx context.Context, pages uint32, wasm []byte) (waze
 		e.mu.Unlock()
 		return r, c.mod, nil
 	}
+	e.inflight++
 	e.mu.Unlock()
+	defer e.compileDone() // runs after the deferred Unlock below
 	// Compile outside the lock: it takes long, and two containers of
 	// different images must not wait for each other. Two first starts of
 	// the same image may both compile; the second result is dropped.
@@ -174,6 +181,12 @@ func (e *Executor) compile(ctx context.Context, pages uint32, wasm []byte) (waze
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// Close arrived during the compilation: start nothing on a runtime
+	// that is about to close.
+	if e.closed {
+		mod.Close(ctx)
+		return nil, nil, errors.New("executor closed")
+	}
 	if c, ok := e.compiled[key]; ok {
 		mod.Close(ctx)
 		return r, c.mod, nil
@@ -202,11 +215,50 @@ func (e *Executor) CacheLen() int {
 	return len(e.compiled)
 }
 
-// Close implements runtime.Executor.
-func (e *Executor) Close(ctx context.Context) error {
+// compileDone ends a compilation that compile counted in inflight.
+func (e *Executor) compileDone() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.inflight--
+	// No compilation begins once closed is set, so zero is reached once.
+	if e.inflight == 0 && e.drained != nil {
+		close(e.drained)
+	}
+}
+
+// drain refuses new compilations and waits for those in flight. wazero
+// cannot be interrupted in them (its cancellation covers only parallel
+// compilation workers), but each is bounded by the size of its module;
+// ctx bounds the wait.
+func (e *Executor) drain(ctx context.Context) error {
+	e.mu.Lock()
 	e.closed = true
+	if e.inflight == 0 {
+		e.mu.Unlock()
+		return nil
+	}
+	if e.drained == nil {
+		e.drained = make(chan struct{})
+	}
+	drained := e.drained
+	e.mu.Unlock()
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("executor close: a module is still compiling: %w", ctx.Err())
+	}
+}
+
+// Close implements runtime.Executor. It waits for the compilations in
+// flight; if ctx ends first it returns its error and leaves the runtimes
+// open, for a later Close to finish.
+func (e *Executor) Close(ctx context.Context) error {
+	if err := e.drain(ctx); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	var errs []error
 	for _, r := range e.runtimes {
 		errs = append(errs, r.Close(ctx))
