@@ -62,7 +62,7 @@ func TestLingerWaits(t *testing.T) {
 			owns = <-got
 		}
 		if waited != tc.waits || owns != tc.owns {
-			t.Errorf("%s: waited %v, owns %v; want %v, %v", tc.name, waited, owns, tc.waits, tc.owns)
+			t.Fatalf("%s: waited %v, owns %v; want %v, %v", tc.name, waited, owns, tc.waits, tc.owns)
 		}
 		p.Close()
 	}
