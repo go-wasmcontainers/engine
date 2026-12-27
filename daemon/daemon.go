@@ -34,7 +34,9 @@ var ErrNoSuchImage = errors.New("no such image")
 // Options configures a daemon.
 type Options struct {
 	// Root holds the image store on disk. One of Root and Backend is
-	// required.
+	// required. New does not lock it: two Daemons on one Root, in one
+	// process or two, overwrite each other's records. wctrd locks its own;
+	// a program embedding this package has to see to it.
 	Root string
 	// Backend holds the image store elsewhere (memory, IndexedDB).
 	Backend image.Backend

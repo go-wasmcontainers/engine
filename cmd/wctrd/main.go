@@ -28,6 +28,7 @@ import (
 	"github.com/go-wasmcontainers/engine/container"
 	"github.com/go-wasmcontainers/engine/daemon"
 	"github.com/go-wasmcontainers/engine/image"
+	"github.com/go-wasmcontainers/engine/internal/datalock"
 	"github.com/go-wasmcontainers/engine/netdriver"
 	"github.com/go-wasmcontainers/engine/network"
 	"github.com/go-wasmcontainers/engine/portmap"
@@ -175,23 +176,36 @@ func listenUnix(path string) (net.Listener, error) {
 		l.Close()
 		return nil, err
 	}
-	return &socketListener{Listener: l, path: path}, nil
+	// Which file is ours, for Close. A nil own (it is already gone) matches
+	// nothing. Windows reads a file's identity at its first comparison, hence
+	// the one here.
+	own, _ := os.Lstat(path)
+	os.SameFile(own, own)
+	return &socketListener{Listener: l, path: path, own: own}, nil
 }
 
-// socketListener removes its socket file when it closes, and then never again:
-// the file goes while the socket still listens, so nobody can have taken the
-// path. Once closed, a new daemon may find the socket unanswered and put its
-// own there, while this one is still waiting for its clients.
+// socketListener removes its socket file when it closes, if the path still
+// holds that file, and then never again. It does so while the socket still
+// listens: another daemon takes the path only once nothing answers there, and
+// while this socket is open no new file can pass for its own.
 type socketListener struct {
 	net.Listener
 	path   string
+	own    os.FileInfo
 	remove sync.Once
 }
 
 func (l *socketListener) Close() error {
-	l.remove.Do(func() { os.Remove(l.path) })
+	l.remove.Do(func() {
+		if now, err := os.Lstat(l.path); err == nil && os.SameFile(now, l.own) {
+			os.Remove(l.path)
+		}
+	})
 	return l.Listener.Close()
 }
+
+// serveHTTP is (*http.Server).Serve; a test replaces it.
+var serveHTTP = (*http.Server).Serve
 
 // newExecutor makes the daemon's executor; a test replaces it.
 var newExecutor = func(o wazero.Options) runtime.Executor { return wazero.New(o) }
@@ -205,6 +219,18 @@ func closeExecutor(e runtime.Executor, out io.Writer) {
 		fmt.Fprintln(out, "wctrd:", err)
 	}
 }
+
+// lockWait is how long a starting daemon waits for the data root: long enough
+// for the one it replaces to stop (ten seconds for its containers and clients,
+// ten for its executor).
+var lockWait = 30 * time.Second
+
+// shutdownWait bounds the stopping of containers and requests.
+var shutdownWait = 10 * time.Second
+
+// heldUntilExit keeps the data root of a daemon that returned with something
+// possibly still writing in it: the lock then goes with the process.
+var heldUntilExit []func()
 
 func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) error {
 	u, err := url.Parse(cfg.Host)
@@ -232,6 +258,22 @@ func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) 
 		// --audio gets Unsupported rather than a link error.
 		mods = append(mods, audio.New(nil))
 	}
+	// One daemon per data root, from before anything in it is read. Deferred
+	// first, so that it is unlocked last.
+	release, err := datalock.Acquire(ctx, cfg.DataRoot, lockWait, func() {
+		fmt.Fprintf(out, "wctrd: another wctrd uses data root %s; waiting up to %s for it to stop\n", cfg.DataRoot, lockWait)
+	})
+	if err != nil {
+		return err
+	}
+	quiet := true // nothing is left that could write in the data root
+	defer func() {
+		if quiet {
+			release()
+		} else {
+			heldUntilExit = append(heldUntilExit, release)
+		}
+	}()
 	exec := newExecutor(wazero.Options{DefaultMemoryLimitBytes: mem, EngineWASI: cfg.WASI == "engine", HostModules: mods})
 	defer closeExecutor(exec, out)
 	var nopt network.Options
@@ -266,6 +308,7 @@ func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) 
 	if err != nil {
 		return err
 	}
+	quiet = false // until the shutdown below has completed
 	if r := d.Restored(); r.Restored > 0 || len(r.Repaired) > 0 {
 		fmt.Fprintf(out, "wctrd: restored %d containers (%d were running and are now exited), removed %d --rm containers\n", r.Restored, r.Stopped, len(r.Removed))
 		for _, m := range r.Repaired {
@@ -286,7 +329,7 @@ func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) 
 	}
 	fmt.Fprintf(out, "wctrd %s listening on unix://%s (data root %s)\n", version, u.Path, cfg.DataRoot)
 	errc := make(chan error, 1)
-	go func() { errc <- srv.Serve(l) }()
+	go func(do func(*http.Server, net.Listener) error) { errc <- do(srv, l) }(serveHTTP)
 	if ready != nil {
 		ready <- u.Path
 	}
@@ -298,9 +341,10 @@ func serve(ctx context.Context, cfg Config, out io.Writer, ready chan<- string) 
 	case <-ctx.Done():
 	}
 	fmt.Fprintln(out, "wctrd: shutting down")
-	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	sctx, cancel := context.WithTimeout(context.Background(), shutdownWait)
 	defer cancel()
 	d.Close(sctx)
-	srv.Shutdown(sctx)
+	// A request or a container that outlasted sctx may still write.
+	quiet = srv.Shutdown(sctx) == nil && sctx.Err() == nil
 	return nil
 }
